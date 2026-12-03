@@ -287,8 +287,8 @@ manage_open_ready (MMBaseModem *modem, GAsyncResult *res, gpointer user_data)
     exchange (modem, select, (GAsyncReadyCallback) exchange_ready, task);
 }
 
-void
-mm_sim_uicc_at_command (MMBaseSim *sim, GTask *task)
+static void
+at_command (MMBaseSim *sim, GTask *task)
 {
     MMUiccCommand *cmd = g_task_get_task_data (task);
     g_autoptr(MMBaseModem) modem = NULL;
@@ -297,7 +297,7 @@ mm_sim_uicc_at_command (MMBaseSim *sim, GTask *task)
     guint8 close[] = { 0x00, 0x70, 0x80, cmd->channel, 0x00 };
     GAsyncReadyCallback callback = (GAsyncReadyCallback) exchange_ready;
 
-    if (mm_sim_uicc_resolve_usim (sim, task, mm_sim_uicc_at_command))
+    if (mm_sim_uicc_resolve_usim (sim, task, at_command))
         return;
     g_object_get (sim, MM_BASE_SIM_MODEM, &modem, NULL);
     switch (cmd->operation) {
@@ -315,4 +315,202 @@ mm_sim_uicc_at_command (MMBaseSim *sim, GTask *task)
         g_assert_not_reached ();
     }
     exchange (modem, apdu, callback, task);
+}
+
+/* SIM7672 rejects +CSIM while SIM sleep is enabled. Keep the card awake
+ * across all open channels, including SELECT failure cleanup. The setting
+ * is modem-wide, so serialize transitions even when the SIM is replaced. */
+typedef struct {
+    GQueue pending;
+    GCancellable *card;
+    guint32 channels;
+    gboolean busy;
+    gboolean restore;
+    GError *error;
+} SimSleep;
+
+#define SIM_SLEEP_KEY "mm-sim-uicc-simcom-sleep"
+
+static void sleep_next (MMBaseModem *modem, SimSleep *sleep);
+
+static void
+sleep_free (SimSleep *sleep)
+{
+    g_assert (g_queue_is_empty (&sleep->pending));
+    g_clear_object (&sleep->card);
+    g_clear_error (&sleep->error);
+    g_free (sleep);
+}
+
+static void
+sleep_complete (MMBaseModem *modem, SimSleep *sleep)
+{
+    g_autoptr(GTask) task = g_queue_pop_head (&sleep->pending);
+
+    if (sleep->error)
+        g_task_return_error (task, g_steal_pointer (&sleep->error));
+    else
+        g_task_return_boolean (task, TRUE);
+    sleep->busy = FALSE;
+    sleep_next (modem, sleep);
+}
+
+static void
+sleep_restore_ready (MMBaseModem *modem, GAsyncResult *res, gpointer user_data)
+{
+    SimSleep *sleep = g_object_get_data (G_OBJECT (modem), SIM_SLEEP_KEY);
+    g_autoptr(GError) error = NULL;
+
+    mm_base_modem_at_command_finish (modem, res, &error);
+    if (error)
+        mm_obj_warn (modem, "couldn't restore SIM sleep: %s", error->message);
+    else
+        sleep->restore = FALSE;
+    if (GPOINTER_TO_INT (user_data))
+        sleep_complete (modem, sleep);
+    else {
+        sleep->busy = FALSE;
+        sleep_next (modem, sleep);
+    }
+}
+
+static void
+sleep_restore (MMBaseModem *modem, SimSleep *sleep, gboolean complete)
+{
+    sleep->busy = TRUE;
+    mm_base_modem_at_command (modem, "+CSIMSLEEP=1", 10, FALSE,
+                              (GAsyncReadyCallback) sleep_restore_ready, GINT_TO_POINTER (complete));
+}
+
+static void
+sleep_command_ready (MMBaseSim *sim, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(MMBaseModem) modem = user_data;
+    SimSleep *sleep = g_object_get_data (G_OBJECT (modem), SIM_SLEEP_KEY);
+    GTask *outer = g_queue_peek_head (&sleep->pending);
+    MMUiccCommand *cmd = g_task_get_task_data (outer);
+    gboolean ok = g_task_propagate_boolean (G_TASK (res), &sleep->error);
+
+    if (!g_cancellable_is_cancelled (g_task_get_cancellable (outer)) && cmd->channel > 0 && cmd->channel <= 19) {
+        if (cmd->operation == MM_UICC_OPEN)
+            sleep->channels |= 1u << cmd->channel;
+        else if (cmd->operation == MM_UICC_CLOSE && ok)
+            sleep->channels &= ~(1u << cmd->channel);
+    }
+    if (!sleep->channels && sleep->restore)
+        sleep_restore (modem, sleep, TRUE);
+    else
+        sleep_complete (modem, sleep);
+}
+
+static void
+sleep_dispatch (MMBaseModem *modem, SimSleep *sleep)
+{
+    GTask *outer = g_queue_peek_head (&sleep->pending);
+    MMBaseSim *sim = g_task_get_source_object (outer);
+    g_autoptr(GTask) task = g_task_new (sim, g_task_get_cancellable (outer),
+                                        (GAsyncReadyCallback) sleep_command_ready, g_object_ref (modem));
+
+    g_task_set_task_data (task, g_task_get_task_data (outer), NULL);
+    if (!g_task_return_error_if_cancelled (task))
+        at_command (sim, task);
+}
+
+static void
+sleep_wake_ready (MMBaseModem *modem, GAsyncResult *res, SimSleep *sleep)
+{
+    mm_base_modem_at_command_finish (modem, res, &sleep->error);
+    if (sleep->error) {
+        /* A timeout may have occurred after the device applied the setting. */
+        sleep_restore (modem, sleep, TRUE);
+        return;
+    }
+    sleep_dispatch (modem, sleep);
+}
+
+static void
+sleep_query_ready (MMBaseModem *modem, GAsyncResult *res, SimSleep *sleep)
+{
+    const gchar *reply;
+    const gchar *value;
+
+    reply = mm_base_modem_at_command_finish (modem, res, &sleep->error);
+    if (!reply) {
+        sleep_complete (modem, sleep);
+        return;
+    }
+    value = mm_strip_tag (reply, "+CSIMSLEEP:");
+    if (g_str_equal (value, "0")) {
+        sleep_dispatch (modem, sleep);
+        return;
+    }
+    if (!g_str_equal (value, "1")) {
+        g_set_error_literal (&sleep->error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Unrecognized SIM sleep setting");
+        sleep_complete (modem, sleep);
+        return;
+    }
+    sleep->restore = TRUE;
+    mm_base_modem_at_command (modem, "+CSIMSLEEP=0", 10, FALSE, (GAsyncReadyCallback) sleep_wake_ready, sleep);
+}
+
+static void
+sleep_next (MMBaseModem *modem, SimSleep *sleep)
+{
+    GTask *task = g_queue_peek_head (&sleep->pending);
+    MMUiccCommand *cmd;
+
+    if (sleep->busy || !task)
+        return;
+    sleep->busy = TRUE;
+    cmd = g_task_get_task_data (task);
+    if (cmd->operation == MM_UICC_OPEN && !sleep->channels &&
+        !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+        g_set_object (&sleep->card, g_task_get_cancellable (task));
+        mm_base_modem_at_command (modem, "+CSIMSLEEP?", 10, FALSE, (GAsyncReadyCallback) sleep_query_ready, sleep);
+    } else
+        sleep_dispatch (modem, sleep);
+}
+
+void
+mm_sim_uicc_at_forget_channels (MMBaseSim *sim, GCancellable *card, guint channel)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+    SimSleep *sleep;
+
+    g_object_get (sim, MM_BASE_SIM_MODEM, &modem, NULL);
+    sleep = modem ? g_object_get_data (G_OBJECT (modem), SIM_SLEEP_KEY) : NULL;
+    if (!sleep || sleep->card != card)
+        return;
+    if (channel)
+        sleep->channels &= ~(1u << channel);
+    else {
+        sleep->channels = 0;
+        g_clear_object (&sleep->card);
+    }
+    if (!sleep->busy && !sleep->channels && sleep->restore)
+        sleep_restore (modem, sleep, FALSE);
+}
+
+void
+mm_sim_uicc_at_command (MMBaseSim *sim, GTask *task)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+    SimSleep *sleep;
+
+    g_object_get (sim, MM_BASE_SIM_MODEM, &modem, NULL);
+    sleep = g_object_get_data (G_OBJECT (modem), SIM_SLEEP_KEY);
+    if (!sleep) {
+        MmGdbusModem *iface = mm_gdbus_object_peek_modem (MM_GDBUS_OBJECT (modem));
+        const gchar *model = iface ? mm_gdbus_modem_get_model (iface) : NULL;
+        const gchar *vendor = iface ? mm_gdbus_modem_get_manufacturer (iface) : NULL;
+
+        if (!model || !vendor || !g_str_has_prefix (model, "SIM7672") || g_ascii_strncasecmp (vendor, "SIMCOM", 6)) {
+            at_command (sim, task);
+            return;
+        }
+        sleep = g_new0 (SimSleep, 1);
+        g_object_set_data_full (G_OBJECT (modem), SIM_SLEEP_KEY, sleep, (GDestroyNotify) sleep_free);
+    }
+    g_queue_push_tail (&sleep->pending, g_object_ref (task));
+    sleep_next (modem, sleep);
 }

@@ -52,5 +52,6 @@ GBytes  *mm_uicc_channel_apdu  (GBytes *command, guint channel);
 GBytes  *mm_uicc_response      (const guint8 *data, gsize len, guint8 sw1, guint8 sw2);
 void     mm_sim_uicc_at_command (MMBaseSim *sim, GTask *task);
 void     mm_sim_uicc_at_load_usim_aid (MMBaseSim *sim, GTask *task);
+void     mm_sim_uicc_at_forget_channels (MMBaseSim *sim, GCancellable *card, guint channel);
 
 #endif

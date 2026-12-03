@@ -189,6 +189,8 @@ close_ready (MMBaseSim *sim, GAsyncResult *res, Channel *channel)
             }
         } else
             mm_obj_warn (sim, "couldn't release UICC channel %u: %s", channel->number, error->message);
+        if (channel->service && channel->abandoned)
+            mm_sim_uicc_at_forget_channels (sim, channel->service->card, channel->number);
     } else if (channel->invocation)
         mm_gdbus_uicc_channel_complete_close (channel->iface, channel->invocation);
     channel_free (channel);
@@ -400,6 +402,7 @@ handle_open (MmGdbusSimUicc *iface, GDBusMethodInvocation *invocation, GVariant 
 static void
 discard_channels (MMUiccService *service)
 {
+    mm_sim_uicc_at_forget_channels (service->sim, service->card, 0);
     while (service->channels) {
         Channel *channel = service->channels->data;
 
