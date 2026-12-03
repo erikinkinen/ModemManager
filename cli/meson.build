@@ -25,6 +25,7 @@ sources = files(
   'mmcli-modem-voice.c',
   'mmcli-output.c',
   'mmcli-sim.c',
+  'mmcli-sim-uicc.c',
   'mmcli-sms.c',
 )
 

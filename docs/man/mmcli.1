@@ -653,6 +653,38 @@ Disable PIN request for a given SIM card. This must be used \fIWITH\fR
 .B \-\-change\-pin=PIN
 Change the PIN for a given SIM card. It will be set to \fBPIN\fR. This
 must be used \fIWITH\fR \fB\-\-pin\fR to supply the old PIN number.
+.TP
+.B \-\-sim\-list\-allowed\-apns[=AID]
+Read the APN control service state and its access point names from the
+USIM. The service table indicates availability. When available, the
+enabled services table indicates whether the list is enforced.
+A separate field reports whether the list allows a network-provided APN.
+The optional hexadecimal application identifier selects a specific USIM
+when the card contains several.
+.TP
+.B \-\-sim\-send\-apdu=AID,APDU[,APDU...]
+Open a logical channel to the hexadecimal application identifier, send the
+commands in order, and close the channel. Encode each command for channel
+zero. The output includes the application selection response and each
+command response with its card status bytes.
+.TP
+.B \-\-sim\-get\-atr
+Read the answer to reset saved by the modem for this card.
+.TP
+.B \-\-sim\-get\-terminal\-capabilities
+Read the terminal capability objects stored in the modem.
+.TP
+.B \-\-sim\-set\-terminal\-capabilities=TLV[,TLV...]|none
+Store hexadecimal terminal capability objects for the next card
+initialization. Use \fBnone\fR to clear the host-supplied list.
+.TP
+.B \-\-sim\-get\-passthrough
+Read the UICC passthrough setting.
+.TP
+.B \-\-sim\-set\-passthrough=on|off
+Reset the card and switch its operating mode. Disable the modem and close
+its logical channels before changing this setting. The modem retains
+the mode after the command exits. Use \fBoff\fR to restore telecom operation.
 
 .SH BEARER OPTIONS
 All bearer options require the \fB\-\-bearer\fR or \fB\-b\fR option.
