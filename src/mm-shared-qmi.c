@@ -3455,6 +3455,7 @@ uim_get_slot_status_ready (QmiClientUim *client,
         sim = mm_sim_qmi_new_initialized (MM_BASE_MODEM (self),
                                           TRUE, /* consider DMS UIM deprecated if we're creating SIM slots */
                                           i + 1, /* slot number is the array index starting at 1 */
+                                          slot_status->logical_slot,
                                           sim_active,
                                           iccid,
                                           NULL,  /* imsi unknown */
@@ -3782,6 +3783,7 @@ update_sim_from_slot_status (MMSharedQmi               *self,
     sim = mm_sim_qmi_new_initialized (MM_BASE_MODEM (self),
                                       TRUE,                              /* consider DMS UIM deprecated if we're creating SIM slots */
                                       slot_index + 1,                    /* slot number is the array index starting at 1 */
+                                      slot_status->logical_slot,
                                       slot_status->physical_slot_status, /* is_active */
                                       iccid,
                                       NULL,  /* imsi unknown */
@@ -3801,6 +3803,8 @@ slot_status_equal (QmiPhysicalSlotStatusSlot *slot_a,
     guint j;
 
     if (slot_a->physical_slot_status != slot_b->physical_slot_status)
+        return FALSE;
+    if (slot_a->physical_slot_status == QMI_UIM_SLOT_STATE_ACTIVE && slot_a->logical_slot != slot_b->logical_slot)
         return FALSE;
     if (slot_a->physical_card_status != slot_b->physical_card_status)
         return FALSE;

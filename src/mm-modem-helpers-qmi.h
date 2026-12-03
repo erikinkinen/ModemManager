@@ -233,6 +233,8 @@ GArray *mm_firmware_unique_id_to_qmi_unique_id (const gchar  *unique_id,
 /*****************************************************************************/
 /* Common UIM Get Card Status parsing */
 
+guint mm_qmi_uim_get_logical_slot (GArray *cards, guint16 primary, GError **error);
+
 gboolean mm_qmi_uim_get_card_status_output_parse (gpointer                           log_object,
                                                   QmiMessageUimGetCardStatusOutput  *output,
                                                   MMModemLock                       *o_lock,

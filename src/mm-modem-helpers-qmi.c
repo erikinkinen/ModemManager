@@ -2910,6 +2910,33 @@ mm_firmware_unique_id_to_qmi_unique_id (const gchar  *unique_id,
 
 /*****************************************************************************/
 
+/* Older modems may expose card status without a physical slot map. Use the
+ * primary provisioning session, or the sole present card for an eUICC without
+ * a provisioned application. Never guess between multiple present cards. */
+guint
+mm_qmi_uim_get_logical_slot (GArray *cards, guint16 primary, GError **error)
+{
+    guint index = primary >> 8;
+    guint slot = 0;
+    guint i;
+
+    if (index != 0xff && index < cards->len &&
+        g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, index).card_state == QMI_UIM_CARD_STATE_PRESENT)
+        return index + 1;
+    for (i = 0; i < cards->len; i++) {
+        if (g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, i).card_state != QMI_UIM_CARD_STATE_PRESENT)
+            continue;
+        if (slot) {
+            g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "Cannot identify the active UICC slot");
+            return 0;
+        }
+        slot = i + 1;
+    }
+    if (!slot)
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No UICC present");
+    return slot;
+}
+
 gboolean
 mm_qmi_uim_get_card_status_output_parse (gpointer                           log_object,
                                          QmiMessageUimGetCardStatusOutput  *output,

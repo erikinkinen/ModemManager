@@ -2165,6 +2165,31 @@ test_mm_bands_to_qmi_cdma_generic (void)
 
 /*****************************************************************************/
 
+static void
+test_uicc_logical_slot (void)
+{
+    QmiMessageUimGetCardStatusOutputCardStatusCardsElement card = { 0 };
+    g_autoptr(GArray) cards = g_array_new (FALSE, FALSE, sizeof (card));
+    g_autoptr(GError) error = NULL;
+
+    card.card_state = QMI_UIM_CARD_STATE_ABSENT;
+    g_array_append_val (cards, card);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0xffff, &error), ==, 0);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND);
+    g_clear_error (&error);
+
+    card.card_state = QMI_UIM_CARD_STATE_PRESENT;
+    g_array_append_val (cards, card);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0xffff, &error), ==, 2);
+    g_assert_no_error (error);
+
+    g_array_append_val (cards, card);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0x0200, &error), ==, 3);
+    g_assert_no_error (error);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0xffff, &error), ==, 0);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED);
+}
+
 int main (int argc, char **argv)
 {
     setlocale (LC_ALL, "");
@@ -2247,6 +2272,8 @@ int main (int argc, char **argv)
     g_test_add_func ("/MM/qmi/mm-bands-to-qmi/eutran/telit/fn990",      test_mm_bands_to_qmi_eutran_telit_fn990);
     g_test_add_func ("/MM/qmi/mm-bands-to-qmi/eutran/telit/fn990-b106", test_mm_bands_to_qmi_eutran_telit_fn990_b106);
     g_test_add_func ("/MM/qmi/mm-bands-to-qmi/cdma/generic",            test_mm_bands_to_qmi_cdma_generic);
+
+    g_test_add_func ("/MM/qmi/uicc/logical-slot", test_uicc_logical_slot);
 
     return g_test_run ();
 }

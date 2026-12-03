@@ -29,6 +29,7 @@
 #include "mm-broadband-modem-qmi.h"
 #include "mm-log-object.h"
 #include "mm-sim-qmi.h"
+#include "mm-sim-uicc.h"
 #include "mm-modem-helpers-qmi.h"
 #include "mm-shared-qmi.h"
 #include "mm-bind.h"
@@ -44,6 +45,7 @@ enum {
 static GParamSpec *properties[PROP_LAST];
 
 struct _MMSimQmiPrivate {
+    guint     logical_slot;
     gboolean  dms_uim_deprecated;
     gchar    *imsi;
 };
@@ -89,6 +91,257 @@ ensure_qmi_client (GTask       *task,
 }
 
 /*****************************************************************************/
+static void uicc_command (MMBaseSim *sim, GTask *task);
+
+static void
+uicc_card_status_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    MMSimQmi *self = g_task_get_source_object (task);
+    MMUiccCommand *cmd = g_task_get_task_data (task);
+    g_autoptr(QmiMessageUimGetCardStatusOutput) out = NULL;
+    g_autoptr(GError) error = NULL;
+    GArray *cards;
+    guint16 primary;
+    guint slot;
+
+    out = qmi_client_uim_get_card_status_finish (client, res, &error);
+    if (!out || !qmi_message_uim_get_card_status_output_get_result (out, &error) ||
+        !qmi_message_uim_get_card_status_output_get_card_status (out, &primary, NULL, NULL, NULL, &cards, &error))
+        goto fail;
+    if (g_task_return_error_if_cancelled (task))
+        return;
+    slot = self->priv->logical_slot;
+    if (!slot) {
+        slot = mm_qmi_uim_get_logical_slot (cards, primary, &error);
+        if (!slot)
+            goto fail;
+    }
+    if (!g_bytes_get_size (cmd->data)) {
+        QmiMessageUimGetCardStatusOutputCardStatusCardsElement *card;
+        QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 *app;
+
+        if (slot > cards->len || slot != (guint) (primary >> 8) + 1)
+            goto missing;
+        card = &g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, slot - 1);
+        if (card->card_state != QMI_UIM_CARD_STATE_PRESENT || (primary & 0xff) >= card->applications->len)
+            goto missing;
+        app = &g_array_index (card->applications, QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2,
+                              primary & 0xff);
+        if (app->type != QMI_UIM_CARD_APPLICATION_TYPE_USIM || !app->application_identifier_value ||
+            !mm_uicc_is_usim_aid ((const guint8 *) app->application_identifier_value->data,
+                                  app->application_identifier_value->len))
+            goto missing;
+        g_bytes_unref (cmd->data);
+        cmd->data = g_bytes_new (app->application_identifier_value->data, app->application_identifier_value->len);
+    }
+    self->priv->logical_slot = slot;
+    uicc_command (MM_BASE_SIM (self), task);
+    return;
+
+missing:
+    g_set_error_literal (&error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No active USIM application in this slot");
+fail:
+    g_task_return_error (task, g_steal_pointer (&error));
+}
+
+static void
+uicc_atr_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    g_autoptr(QmiMessageUimGetSlotStatusOutput) out = NULL;
+    g_autoptr(GError) error = NULL;
+    GArray *slots, *info;
+    MMSimQmi *self = g_task_get_source_object (task);
+    guint physical = mm_base_sim_get_slot_number (MM_BASE_SIM (self));
+    guint logical = self->priv->logical_slot;
+    GArray *atr;
+    guint index = G_MAXUINT;
+    guint i;
+
+    out = qmi_client_uim_get_slot_status_finish (client, res, &error);
+    if (!out || !qmi_message_uim_get_slot_status_output_get_result (out, &error) ||
+        !qmi_message_uim_get_slot_status_output_get_physical_slot_status (out, &slots, &error) ||
+        !qmi_message_uim_get_slot_status_output_get_physical_slot_information (out, &info, &error)) {
+        g_task_return_error (task, g_steal_pointer (&error));
+        return;
+    }
+    if (slots->len != info->len) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Mismatched physical slot information");
+        return;
+    }
+    for (i = 0; i < slots->len; i++) {
+        QmiPhysicalSlotStatusSlot *status = &g_array_index (slots, QmiPhysicalSlotStatusSlot, i);
+
+        if (status->physical_slot_status != QMI_UIM_SLOT_STATE_ACTIVE ||
+            (physical && physical != i + 1) || (logical && logical != status->logical_slot))
+            continue;
+        if (index != G_MAXUINT) {
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "Cannot identify the active UICC slot");
+            return;
+        }
+        index = i;
+    }
+    atr = index < info->len ? g_array_index (info, QmiPhysicalSlotInformationSlot, index).atr_value : NULL;
+    if (!atr || !atr->len) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No ATR reported for this SIM");
+        return;
+    }
+    g_task_return_pointer (task, g_variant_ref_sink (g_variant_new ("(@ay)",
+        g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, atr->data, atr->len, 1))), (GDestroyNotify) g_variant_unref);
+}
+
+static void
+uicc_control (MMBaseSim *sim, GTask *task)
+{
+    MMUiccControl *control = g_task_get_task_data (task);
+    QmiClient *client;
+
+    if (control->operation != MM_UICC_GET_ATR) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "UICC control unsupported by QMI");
+        return;
+    }
+    if (ensure_qmi_client (g_object_ref (task), MM_SIM_QMI (sim), QMI_SERVICE_UIM, &client))
+        qmi_client_uim_get_slot_status (QMI_CLIENT_UIM (client), NULL, 10, g_task_get_cancellable (task),
+                                        (GAsyncReadyCallback) uicc_atr_ready, task);
+}
+
+/* Logical channels */
+
+static void
+uicc_open_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    MMUiccCommand *cmd = g_task_get_task_data (task);
+    g_autoptr(QmiMessageUimOpenLogicalChannelOutput) out = NULL;
+    g_autoptr(GError) error = NULL;
+    GArray *data = NULL;
+    guint8 number, sw1 = 0x90, sw2 = 0x00;
+
+    out = qmi_client_uim_open_logical_channel_finish (client, res, &error);
+    if (!out || !qmi_message_uim_open_logical_channel_output_get_result (out, &error) ||
+        !qmi_message_uim_open_logical_channel_output_get_channel_id (out, &number, &error))
+        goto fail;
+    cmd->channel = number;
+    /* The card result TLV is optional. A successful open with a channel ID
+     * is the transport's confirmation that SELECT completed. */
+    qmi_message_uim_open_logical_channel_output_get_card_result (out, &sw1, &sw2, NULL);
+    qmi_message_uim_open_logical_channel_output_get_select_response (out, &data, NULL);
+    cmd->response = mm_uicc_response (data ? (guint8 *) data->data : NULL, data ? data->len : 0, sw1, sw2);
+    g_task_return_boolean (task, TRUE);
+    return;
+fail:
+    g_task_return_error (task, g_steal_pointer (&error));
+}
+
+static void
+uicc_send_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    MMUiccCommand *cmd = g_task_get_task_data (task);
+    g_autoptr(QmiMessageUimSendApduOutput) out = NULL;
+    g_autoptr(GError) error = NULL;
+    GArray *response;
+
+    out = qmi_client_uim_send_apdu_finish (client, res, &error);
+    if (!out || !qmi_message_uim_send_apdu_output_get_result (out, &error) ||
+        !qmi_message_uim_send_apdu_output_get_apdu_response (out, &response, &error))
+        g_task_return_error (task, g_steal_pointer (&error));
+    else if (response->len < 2)
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Truncated response APDU");
+    else {
+        cmd->response = g_bytes_new (response->data, response->len);
+        g_task_return_boolean (task, TRUE);
+    }
+}
+
+static void
+uicc_close_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    g_autoptr(QmiMessageUimLogicalChannelOutput) out = NULL;
+    g_autoptr(GError) error = NULL;
+    guint8 sw1, sw2;
+
+    out = qmi_client_uim_logical_channel_finish (client, res, &error);
+    if (!out || !qmi_message_uim_logical_channel_output_get_result (out, &error))
+        g_task_return_error (task, g_steal_pointer (&error));
+    else if (qmi_message_uim_logical_channel_output_get_card_result (out, &sw1, &sw2, NULL) &&
+             !mm_uicc_status_success (sw1, sw2))
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Close channel returned %02X%02X", sw1, sw2);
+    else
+        g_task_return_boolean (task, TRUE);
+}
+
+static void
+uicc_command (MMBaseSim *sim, GTask *task)
+{
+    MMUiccCommand *cmd = g_task_get_task_data (task);
+    QmiClient *client;
+    guint slot = MM_SIM_QMI (sim)->priv->logical_slot;
+    GCancellable *cancellable = g_task_get_cancellable (task);
+
+    if (!ensure_qmi_client (g_object_ref (task), MM_SIM_QMI (sim), QMI_SERVICE_UIM, &client))
+        return;
+    /* ensure_qmi_client() consumes the new reference on failure. Each of the
+     * callbacks below consumes that reference on success. */
+    if (cmd->operation == MM_UICC_OPEN && (!slot || !g_bytes_get_size (cmd->data))) {
+        qmi_client_uim_get_card_status (QMI_CLIENT_UIM (client), NULL, 10, cancellable,
+                                        (GAsyncReadyCallback) uicc_card_status_ready, task);
+        return;
+    }
+    g_assert (slot);
+    switch (cmd->operation) {
+    case MM_UICC_OPEN: {
+        g_autoptr(QmiMessageUimOpenLogicalChannelInput) input = qmi_message_uim_open_logical_channel_input_new ();
+        g_autoptr(GArray) aid = g_array_new (FALSE, FALSE, sizeof (guint8));
+        QmiUimFileControlInformation fci;
+
+        fci = (cmd->p2 == 0x04) ? QMI_UIM_FILE_CONTROL_INFORMATION_FCP :
+              (cmd->p2 == 0x0c) ? QMI_UIM_FILE_CONTROL_INFORMATION_NO_DATA : QMI_UIM_FILE_CONTROL_INFORMATION_FCI;
+        g_array_append_vals (aid, g_bytes_get_data (cmd->data, NULL), g_bytes_get_size (cmd->data));
+        qmi_message_uim_open_logical_channel_input_set_slot (input, slot, NULL);
+        qmi_message_uim_open_logical_channel_input_set_aid (input, aid, NULL);
+        qmi_message_uim_open_logical_channel_input_set_file_control_information (input, fci, NULL);
+        qmi_client_uim_open_logical_channel (QMI_CLIENT_UIM (client), input, 30, cancellable,
+                                            (GAsyncReadyCallback) uicc_open_ready, task);
+        break;
+    }
+    case MM_UICC_SEND: {
+        g_autoptr(QmiMessageUimSendApduInput) input = qmi_message_uim_send_apdu_input_new ();
+        g_autoptr(GArray) apdu = g_array_new (FALSE, FALSE, sizeof (guint8));
+        g_autoptr(GBytes) encoded = mm_uicc_channel_apdu (cmd->data, cmd->channel);
+
+        /* The command must fit in a single QMI message including its TLVs. */
+        if (g_bytes_get_size (encoded) > 65500) {
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "APDU too large for QMI");
+            g_object_unref (task);
+            return;
+        }
+        g_array_append_vals (apdu, g_bytes_get_data (encoded, NULL), g_bytes_get_size (encoded));
+        qmi_message_uim_send_apdu_input_set_slot (input, slot, NULL);
+        qmi_message_uim_send_apdu_input_set_channel_id (input, cmd->channel, NULL);
+        qmi_message_uim_send_apdu_input_set_apdu (input, apdu, NULL);
+        qmi_client_uim_send_apdu (QMI_CLIENT_UIM (client), input, 30, cancellable,
+                                  (GAsyncReadyCallback) uicc_send_ready, task);
+        break;
+    }
+    case MM_UICC_CLOSE: {
+        g_autoptr(QmiMessageUimLogicalChannelInput) input = qmi_message_uim_logical_channel_input_new ();
+
+        qmi_message_uim_logical_channel_input_set_slot (input, slot, NULL);
+        qmi_message_uim_logical_channel_input_set_channel_id (input, cmd->channel, NULL);
+        qmi_client_uim_logical_channel (QMI_CLIENT_UIM (client), input, 30, cancellable,
+                                       (GAsyncReadyCallback) uicc_close_ready, task);
+        break;
+    }
+    default:
+        g_assert_not_reached ();
+    }
+}
+
+/*****************************************************************************/
+
 /* Wait for SIM ready */
 
 #define SIM_READY_CHECKS_MAX 5
@@ -1830,6 +2083,7 @@ MMBaseSim *
 mm_sim_qmi_new_initialized (MMBaseModem *modem,
                             gboolean     dms_uim_deprecated,
                             guint        slot_number,
+                            guint        logical_slot,
                             gboolean     active,
                             const gchar *sim_identifier,
                             const gchar *imsi,
@@ -1854,6 +2108,7 @@ mm_sim_qmi_new_initialized (MMBaseModem *modem,
                                      "emergency-numbers",           emergency_numbers,
                                      NULL));
 
+    MM_SIM_QMI (sim)->priv->logical_slot = logical_slot;
     mm_base_sim_export (sim);
     return sim;
 }
@@ -1922,6 +2177,9 @@ mm_sim_qmi_class_init (MMSimQmiClass *klass)
     MMBaseSimClass *base_sim_class = MM_BASE_SIM_CLASS (klass);
 
     g_type_class_add_private (object_class, sizeof (MMSimQmiPrivate));
+    base_sim_class->uicc_command = uicc_command;
+    base_sim_class->uicc_control = uicc_control;
+    base_sim_class->uicc_control_mask = MM_UICC_CONTROL_MASK (MM_UICC_GET_ATR);
 
     object_class->get_property = get_property;
     object_class->set_property = set_property;
