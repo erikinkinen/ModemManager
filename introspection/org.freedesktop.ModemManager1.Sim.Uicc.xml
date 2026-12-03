@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: LGPL-2.0-or-later -->
+<!-- Based on the 2022 UICC proposal by Somashekhar Puttagangaiah and
+     Shilpa Shivakumar. Copyright (C) 2022 Intel Corporation. -->
+<node name="/">
+  <!--
+      org.freedesktop.ModemManager1.Sim.Uicc:
+      @short_description: Logical channel access to the card in a SIM slot.
+
+      Open a logical channel to a card application without taking over the
+      basic channel used for registration. The SIM object identifies the active
+      logical slot through which commands reach a physical UICC or an eUICC.
+      An explicit application identifier can be used on an eUICC without an
+      enabled profile if the modem exposes that slot. This interface has no
+      selector for a different eUICC port, such as a dedicated MEP-A1 command
+      port.
+      Since: 1.26
+  -->
+  <interface name="org.freedesktop.ModemManager1.Sim.Uicc">
+    <!--
+        OpenChannel:
+        @aid: Application identifier (5 to 16 bytes), or empty to resolve the USIM application on this card.
+        @p2: SELECT response template (0x00 for FCI, 0x04 for FCP, 0x0c for no data).
+        @timeout: Inactivity timeout in seconds, or zero for the default of 60 seconds.
+        @channel: Object owned by this D-Bus connection.
+        @session_id: Logical channel number allocated by the card (1 to 19).
+        @response: SELECT response data followed by the two card status bytes.
+          A transport that only confirms successful selection uses 90 00.
+
+        Opens a logical channel and selects the application. The daemon closes
+        the channel when the calling bus connection disappears, the SIM is
+        removed, or the inactivity timeout expires. The timeout starts after
+        the open reply and restarts after each APDU finishes. Opening a
+        channel requires the Uicc authorization.
+        Since: 1.26
+    -->
+    <method name="OpenChannel">
+      <arg name="aid" type="ay" direction="in"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+      <arg name="p2" type="y" direction="in"/>
+      <arg name="timeout" type="u" direction="in"/>
+      <arg name="channel" type="o" direction="out"/>
+      <arg name="session_id" type="y" direction="out"/>
+      <arg name="response" type="ay" direction="out"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+    </method>
+    <!--
+        GetAtr:
+        @atr: Answer to reset saved by the modem.
+
+        Retrieve the ATR for this card without resetting it.
+        Since: 1.26
+    -->
+    <method name="GetAtr">
+      <arg name="atr" type="ay" direction="out"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+    </method>
+    <!--
+        GetTerminalCapabilities:
+        @capabilities: Terminal capability objects stored by the modem.
+        Since: 1.26
+    -->
+    <method name="GetTerminalCapabilities">
+      <arg name="capabilities" type="aay" direction="out"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+    </method>
+    <!--
+        SetTerminalCapabilities:
+        @capabilities: Terminal capability objects to store in the modem.
+
+        The modem supplies these objects on the next insertion or reset.
+        An empty array clears the host-supplied objects.
+        Since: 1.26
+    -->
+    <method name="SetTerminalCapabilities">
+      <arg name="capabilities" type="aay" direction="in"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+    </method>
+    <!--
+        GetPassThrough:
+        @enabled: Whether the modem is in UICC passthrough mode.
+        Since: 1.26
+    -->
+    <method name="GetPassThrough">
+      <arg name="enabled" type="b" direction="out"/>
+    </method>
+    <!--
+        SetPassThrough:
+        @enabled: Enter passthrough mode if true, or return to telecom mode.
+
+        Changing modes resets the card. Disable the modem and close all
+        logical channels first. The modem retains the requested mode when
+        the caller disconnects. Call this method with false to restore
+        normal telecom operation.
+        Since: 1.26
+    -->
+    <method name="SetPassThrough">
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+  </interface>
+</node>

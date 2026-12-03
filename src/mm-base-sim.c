@@ -29,6 +29,7 @@
 
 #include "mm-iface-modem.h"
 #include "mm-base-sim.h"
+#include "mm-sim-uicc.h"
 #include "mm-base-modem-at.h"
 #include "mm-base-modem.h"
 #include "mm-log-object.h"
@@ -65,6 +66,7 @@ static GParamSpec *properties[PROP_LAST];
 struct _MMBaseSimPrivate {
     /* The connection to the system bus */
     GDBusConnection *connection;
+    MMUiccService   *uicc;
     guint            dbus_id;
 
     /* The authorization provider */
@@ -1677,12 +1679,14 @@ sim_dbus_export (MMBaseSim *self)
                                            &error)) {
         mm_obj_warn (self, "couldn't export SIM: %s", error->message);
         g_error_free (error);
-    }
+    } else
+        self->priv->uicc = mm_sim_uicc_export (self, self->priv->connection, self->priv->path);
 }
 
 static void
 sim_dbus_unexport (MMBaseSim *self)
 {
+    g_clear_pointer (&self->priv->uicc, mm_sim_uicc_unexport);
     /* Only unexport if currently exported */
     if (g_dbus_interface_skeleton_get_object_path (G_DBUS_INTERFACE_SKELETON (self)))
         g_dbus_interface_skeleton_unexport (G_DBUS_INTERFACE_SKELETON (self));
@@ -3159,6 +3163,9 @@ static void
 mm_base_sim_class_init (MMBaseSimClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+    klass->uicc_command = mm_sim_uicc_at_command;
+    klass->uicc_load_usim_aid = mm_sim_uicc_at_load_usim_aid;
 
     g_type_class_add_private (object_class, sizeof (MMBaseSimPrivate));
 

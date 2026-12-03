@@ -167,6 +167,8 @@
       unlocking.
     </para>
     <xi:include href="mm-gdbus-doc-org.freedesktop.ModemManager1.Sim.xml"/>
+    <xi:include href="mm-gdbus-doc-org.freedesktop.ModemManager1.Sim.Uicc.xml"/>
+    <xi:include href="mm-gdbus-doc-org.freedesktop.ModemManager1.UiccChannel.xml"/>
   </chapter>
 
   <chapter id="ref-dbus-object-sms">

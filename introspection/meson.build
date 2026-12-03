@@ -31,7 +31,11 @@ mm_ifaces_modem = files(
 )
 
 mm_ifaces_cbm = files('org.freedesktop.ModemManager1.Cbm.xml',)
-mm_ifaces_sim = files('org.freedesktop.ModemManager1.Sim.xml')
+mm_ifaces_sim = files(
+  'org.freedesktop.ModemManager1.Sim.xml',
+  'org.freedesktop.ModemManager1.Sim.Uicc.xml',
+  'org.freedesktop.ModemManager1.UiccChannel.xml',
+)
 mm_ifaces_sms = files('org.freedesktop.ModemManager1.Sms.xml',)
 
 install_data(
