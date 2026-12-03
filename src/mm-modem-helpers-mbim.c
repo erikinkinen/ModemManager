@@ -1758,3 +1758,117 @@ mm_register_mbim_errors (void)
 
     g_once_init_leave (&mbim_errors_registered, 1);
 }
+
+/*****************************************************************************/
+
+static MbimMessage *
+build_capabilities (GVariant *array, GError **error)
+{
+    gsize count = g_variant_n_children (array);
+    g_autoptr(MbimTerminalCapabilityInfoArray) caps = g_new0 (MbimTerminalCapabilityInfo *, count + 1);
+    gsize i;
+
+    for (i = 0; i < count; i++) {
+        g_autoptr(GVariant) bytes = g_variant_get_child_value (array, i);
+        gsize size;
+        const guint8 *data = g_variant_get_fixed_array (bytes, &size, 1);
+        const guint8 *p = data, *value;
+        gsize left = size, length;
+        guint tag;
+
+        if (!mm_utils_next_ber_tlv (&p, &left, &tag, &value, &length) || left) {
+            g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                         "Terminal capability %" G_GSIZE_FORMAT " must contain one TLV", i + 1);
+            return NULL;
+        }
+        caps[i] = g_new0 (MbimTerminalCapabilityInfo, 1);
+        caps[i]->terminal_capability_data_size = size;
+        caps[i]->terminal_capability_data = g_memdup (data, size);
+    }
+    return mbim_message_ms_uicc_low_level_access_terminal_capability_set_new (
+        count, (const MbimTerminalCapabilityInfo *const *) caps, error);
+}
+
+MbimMessage *
+mm_mbim_uicc_control_request (const MMUiccControl *control, GError **error)
+{
+    switch (control->operation) {
+    case MM_UICC_GET_ATR:
+        return mbim_message_ms_uicc_low_level_access_atr_query_new (error);
+    case MM_UICC_GET_CAPABILITIES:
+        return mbim_message_ms_uicc_low_level_access_terminal_capability_query_new (error);
+    case MM_UICC_SET_CAPABILITIES:
+        return build_capabilities (control->argument, error);
+    case MM_UICC_GET_PASSTHROUGH:
+        return mbim_message_ms_uicc_low_level_access_reset_query_new (error);
+    case MM_UICC_SET_PASSTHROUGH:
+        return mbim_message_ms_uicc_low_level_access_reset_set_new (g_variant_get_boolean (control->argument) ?
+            MBIM_UICC_PASS_THROUGH_ACTION_ENABLE : MBIM_UICC_PASS_THROUGH_ACTION_DISABLE, error);
+    default:
+        g_assert_not_reached ();
+    }
+}
+
+GVariant *
+mm_mbim_uicc_control_response (const MMUiccControl *control, const MbimMessage *reply, GError **error)
+{
+    GVariant *result = NULL;
+
+    if (!mbim_message_response_get_result (reply, MBIM_MESSAGE_TYPE_COMMAND_DONE, error))
+        return NULL;
+    switch (control->operation) {
+    case MM_UICC_GET_ATR: {
+        guint32 size;
+        const guint8 *atr;
+
+        if (!mbim_message_ms_uicc_low_level_access_atr_response_parse (reply, &size, &atr, error))
+            break;
+        if (size < 2 || size > 33) {
+            g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Invalid UICC ATR length");
+            break;
+        }
+        result = g_variant_new ("(@ay)", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, atr, size, 1));
+        break;
+    }
+    case MM_UICC_GET_CAPABILITIES: {
+        g_autoptr(MbimTerminalCapabilityInfoArray) caps = NULL;
+        guint32 count, i;
+        GVariantBuilder builder;
+
+        if (!mbim_message_ms_uicc_low_level_access_terminal_capability_response_parse (reply, &count, &caps, error))
+            break;
+        g_variant_builder_init (&builder, G_VARIANT_TYPE ("aay"));
+        for (i = 0; i < count; i++)
+            g_variant_builder_add_value (&builder, g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                caps[i]->terminal_capability_data, caps[i]->terminal_capability_data_size, 1));
+        result = g_variant_new ("(aay)", &builder);
+        break;
+    }
+    case MM_UICC_GET_PASSTHROUGH:
+    case MM_UICC_SET_PASSTHROUGH: {
+        MbimUiccPassThroughStatus status;
+        gboolean enabled;
+
+        if (!mbim_message_ms_uicc_low_level_access_reset_response_parse (reply, &status, error))
+            break;
+        if (status != MBIM_UICC_PASS_THROUGH_STATUS_ENABLED && status != MBIM_UICC_PASS_THROUGH_STATUS_DISABLED) {
+            g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Unknown UICC passthrough status");
+            break;
+        }
+        enabled = status == MBIM_UICC_PASS_THROUGH_STATUS_ENABLED;
+        if (control->operation == MM_UICC_GET_PASSTHROUGH)
+            result = g_variant_new ("(b)", enabled);
+        else if (g_variant_get_boolean (control->argument) == enabled)
+            result = g_variant_new ("()");
+        else
+            g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Modem did not change UICC passthrough mode");
+        break;
+    }
+    case MM_UICC_SET_CAPABILITIES:
+        result = g_variant_new ("()");
+        break;
+    default:
+        g_assert_not_reached ();
+    }
+    return result ? g_variant_ref_sink (result) : NULL;
+}
