@@ -22,6 +22,7 @@
 
 #include "mm-modem-helpers-qmi.h"
 #include "mm-modem-helpers.h"
+#include "mm-sim-uicc.h"
 #include "mm-error-helpers.h"
 #include "mm-enums-types.h"
 #include "mm-flags-types.h"
@@ -2976,6 +2977,44 @@ mm_qmi_uim_get_logical_slot (GArray *cards, guint16 primary, GError **error)
     if (!slot)
         g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No UICC present");
     return slot;
+}
+
+GBytes *
+mm_qmi_uim_get_slot_usim_aid (GArray  *cards,
+                              guint    slot,
+                              guint16  primary,
+                              guint16  secondary,
+                              GError **error)
+{
+    const QmiMessageUimGetCardStatusOutputCardStatusCardsElement *card;
+    const guint16                                                 sessions[] = { primary, secondary };
+    guint                                                         i;
+
+    if (!slot || slot > cards->len)
+        goto missing;
+    card = &g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, slot - 1);
+    if (card->card_state != QMI_UIM_CARD_STATE_PRESENT)
+        goto missing;
+
+    for (i = 0; i < G_N_ELEMENTS (sessions); i++) {
+        const QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 *app;
+        guint                                                                              app_index;
+
+        /* The high byte identifies the card and the low byte the application. */
+        if (sessions[i] == G_MAXUINT16 || (guint) (sessions[i] >> 8) != slot - 1)
+            continue;
+        app_index = sessions[i] & 0xff;
+        if (app_index >= card->applications->len)
+            continue;
+        app = &g_array_index (card->applications, QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2, app_index);
+        if (app->type == QMI_UIM_CARD_APPLICATION_TYPE_USIM && app->application_identifier_value &&
+            mm_uicc_is_usim_aid ((const guint8 *) app->application_identifier_value->data, app->application_identifier_value->len))
+            return g_bytes_new (app->application_identifier_value->data, app->application_identifier_value->len);
+    }
+
+missing:
+    g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No active USIM application in slot %u", slot);
+    return NULL;
 }
 
 gboolean

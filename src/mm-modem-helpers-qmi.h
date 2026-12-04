@@ -246,6 +246,12 @@ gboolean mm_qmi_uim_get_slot_identifiers (const QmiPhysicalSlotStatusSlot      *
 
 guint mm_qmi_uim_get_logical_slot (GArray *cards, guint16 primary, GError **error);
 
+GBytes *mm_qmi_uim_get_slot_usim_aid (GArray  *cards,
+                                      guint    slot,
+                                      guint16  primary,
+                                      guint16  secondary,
+                                      GError **error);
+
 gboolean mm_qmi_uim_get_card_status_output_parse (gpointer                           log_object,
                                                   QmiMessageUimGetCardStatusOutput  *output,
                                                   MMModemLock                       *o_lock,

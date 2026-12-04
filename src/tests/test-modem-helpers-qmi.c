@@ -2217,6 +2217,54 @@ test_uim_slot_identifiers (void)
 }
 
 static void
+test_uicc_slot_usim_aid (void)
+{
+    static const guint8 primary_aid[] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0x01 };
+    static const guint8 secondary_aid[] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0x02 };
+    QmiMessageUimGetCardStatusOutputCardStatusCardsElement                      card = { 0 };
+    QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 app = { 0 };
+    g_autoptr(GArray) cards = g_array_new (FALSE, FALSE, sizeof (card));
+    g_autoptr(GArray) first_apps = g_array_new (FALSE, FALSE, sizeof (app));
+    g_autoptr(GArray) second_apps = g_array_new (FALSE, FALSE, sizeof (app));
+    g_autoptr(GArray) first_aid = g_array_new (FALSE, FALSE, sizeof (guint8));
+    g_autoptr(GArray) second_aid = g_array_new (FALSE, FALSE, sizeof (guint8));
+    g_autoptr(GBytes) aid = NULL;
+    g_autoptr(GError) error = NULL;
+
+    card.card_state = QMI_UIM_CARD_STATE_PRESENT;
+    app.type = QMI_UIM_CARD_APPLICATION_TYPE_USIM;
+    app.application_identifier_value = g_array_append_vals (first_aid, primary_aid, sizeof (primary_aid));
+    card.applications = g_array_append_val (first_apps, app);
+    g_array_append_val (cards, card);
+
+    app.type = QMI_UIM_CARD_APPLICATION_TYPE_ISIM;
+    app.application_identifier_value = NULL;
+    g_array_append_val (second_apps, app);
+    app.type = QMI_UIM_CARD_APPLICATION_TYPE_USIM;
+    app.application_identifier_value = g_array_append_vals (second_aid, secondary_aid, sizeof (secondary_aid));
+    card.applications = g_array_append_val (second_apps, app);
+    g_array_append_val (cards, card);
+
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 1, 0x0000, 0x0101, &error);
+    g_assert_no_error (error);
+    g_assert_cmpmem (g_bytes_get_data (aid, NULL), g_bytes_get_size (aid), primary_aid, sizeof (primary_aid));
+    g_clear_pointer (&aid, g_bytes_unref);
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 2, 0x0000, 0x0101, &error);
+    g_assert_no_error (error);
+    g_assert_cmpmem (g_bytes_get_data (aid, NULL), g_bytes_get_size (aid), secondary_aid, sizeof (secondary_aid));
+    g_clear_pointer (&aid, g_bytes_unref);
+
+    /* Neither an unprovisioned slot nor an ISIM should select the other card's USIM. */
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 2, 0x0000, 0xffff, &error);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND);
+    g_assert_null (aid);
+    g_clear_error (&error);
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 2, 0x0000, 0x0100, &error);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND);
+    g_assert_null (aid);
+}
+
+static void
 test_uicc_logical_slot (void)
 {
     QmiMessageUimGetCardStatusOutputCardStatusCardsElement card = { 0 };
@@ -2326,6 +2374,7 @@ int main (int argc, char **argv)
 
     g_test_add_func ("/MM/qmi/uim/slot-identifiers", test_uim_slot_identifiers);
     g_test_add_func ("/MM/qmi/uicc/logical-slot", test_uicc_logical_slot);
+    g_test_add_func ("/MM/qmi/uicc/slot-usim-aid", test_uicc_slot_usim_aid);
 
     return g_test_run ();
 }

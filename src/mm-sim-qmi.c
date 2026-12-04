@@ -102,12 +102,12 @@ uicc_card_status_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_d
     g_autoptr(QmiMessageUimGetCardStatusOutput) out = NULL;
     g_autoptr(GError) error = NULL;
     GArray *cards;
-    guint16 primary;
+    guint16 primary, secondary;
     guint slot;
 
     out = qmi_client_uim_get_card_status_finish (client, res, &error);
     if (!out || !qmi_message_uim_get_card_status_output_get_result (out, &error) ||
-        !qmi_message_uim_get_card_status_output_get_card_status (out, &primary, NULL, NULL, NULL, &cards, &error))
+        !qmi_message_uim_get_card_status_output_get_card_status (out, &primary, NULL, &secondary, NULL, &cards, &error))
         goto fail;
     if (g_task_return_error_if_cancelled (task))
         return;
@@ -118,29 +118,18 @@ uicc_card_status_ready (QmiClientUim *client, GAsyncResult *res, gpointer user_d
             goto fail;
     }
     if (!g_bytes_get_size (cmd->data)) {
-        QmiMessageUimGetCardStatusOutputCardStatusCardsElement *card;
-        QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 *app;
+        GBytes *aid;
 
-        if (slot > cards->len || slot != (guint) (primary >> 8) + 1)
-            goto missing;
-        card = &g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, slot - 1);
-        if (card->card_state != QMI_UIM_CARD_STATE_PRESENT || (primary & 0xff) >= card->applications->len)
-            goto missing;
-        app = &g_array_index (card->applications, QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2,
-                              primary & 0xff);
-        if (app->type != QMI_UIM_CARD_APPLICATION_TYPE_USIM || !app->application_identifier_value ||
-            !mm_uicc_is_usim_aid ((const guint8 *) app->application_identifier_value->data,
-                                  app->application_identifier_value->len))
-            goto missing;
+        aid = mm_qmi_uim_get_slot_usim_aid (cards, slot, primary, secondary, &error);
+        if (!aid)
+            goto fail;
         g_bytes_unref (cmd->data);
-        cmd->data = g_bytes_new (app->application_identifier_value->data, app->application_identifier_value->len);
+        cmd->data = aid;
     }
     self->priv->logical_slot = slot;
     uicc_command (MM_BASE_SIM (self), task);
     return;
 
-missing:
-    g_set_error_literal (&error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No active USIM application in this slot");
 fail:
     g_task_return_error (task, g_steal_pointer (&error));
 }
