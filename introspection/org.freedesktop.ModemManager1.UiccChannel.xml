@@ -29,8 +29,10 @@
         ModemManager encodes the logical channel. MANAGE CHANNEL is reserved
         for the daemon. A card-reported failure is returned in SW1 and SW2.
         The caller constructs the secure messaging payload and indicates the
-        mode in the class byte. The transport must support that mode on the
-        allocated channel, otherwise the call returns an Unsupported error.
+        mode in the class byte. If the scheme authenticates the class byte,
+        account for SessionId when computing the message authentication code.
+        The transport must support that mode on the allocated channel,
+        otherwise the call returns an Unsupported error.
         Since: 1.26
     -->
     <method name="SendApdu">

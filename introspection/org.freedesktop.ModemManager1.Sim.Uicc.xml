@@ -10,10 +10,15 @@
       Open a logical channel to a card application without taking over the
       basic channel used for registration. The SIM object identifies the active
       logical slot through which commands reach a physical UICC or an eUICC.
+      On an eUICC with multiple enabled profiles, the channel belongs to the
+      port mapped to that slot. The application selected on the port determines
+      the scope of a command. Each enabled profile has its own PIN state.
+      The Sim interface defines the PIN operations.
+
       An explicit application identifier can be used on an eUICC without an
-      enabled profile if the modem exposes that slot. This interface has no
-      selector for a different eUICC port, such as a dedicated MEP-A1 command
-      port.
+      enabled profile if the modem exposes that port as an active SIM slot.
+      Access to a dedicated MEP-A1 command port requires the modem to expose
+      that port separately.
       Since: 1.26
   -->
   <interface name="org.freedesktop.ModemManager1.Sim.Uicc">

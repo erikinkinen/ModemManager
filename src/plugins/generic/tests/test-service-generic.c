@@ -370,6 +370,21 @@ test_uicc (TestFixture *fixture)
         wait_for_closes (port, ++closes);
     }
 
+    /* An eUICC management application can be selected even when EF.DIR
+     * supplies no USIM. The class and payload come from the caller. */
+    {
+        const gchar *read_dir = "AT+CRSM=178,12032,1,4,0";
+        guint        dir_reads = test_port_context_command_count (port, read_dir);
+
+        test_port_context_set_command (port, read_dir, "\r\n+CRSM: 106,130,\"\"\r\n\r\nOK\r\n");
+        mock_csim (port, "01A4040410A0000005591010FFFFFFFF8900000100", "9000");
+        mock_csim (port, "09CA000002DEAD", "BEEF9000");
+        g_clear_pointer (&output, g_free);
+        output = run_uicc_cli (path, "--sim-send-apdu=A0000005591010FFFFFFFF8900000100,08CA000002DEAD", TRUE);
+        g_assert_nonnull (strstr (output, "\"BEEF9000\""));
+        g_assert_cmpuint (test_port_context_command_count (port, read_dir), ==, dir_reads);
+    }
+
     test_port_context_stop (port);
     test_port_context_free (port);
 }
