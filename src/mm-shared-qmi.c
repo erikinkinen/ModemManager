@@ -3343,6 +3343,42 @@ mm_shared_qmi_load_sim_slots_finish (MMIfaceModem  *self,
     return TRUE;
 }
 
+static MMBaseSim *
+create_sim_from_slot_status (MMSharedQmi               *self,
+                             guint                      slot_index,
+                             QmiPhysicalSlotStatusSlot *status,
+                             GArray                    *slot_info,
+                             GArray                    *slot_eids)
+{
+    g_autofree gchar  *iccid = NULL;
+    g_autofree gchar  *eid = NULL;
+    g_autoptr(GError)  error = NULL;
+    MMSimType          sim_type;
+
+    if (!mm_qmi_uim_get_slot_identifiers (
+            status,
+            slot_info ? &g_array_index (slot_info, QmiPhysicalSlotInformationSlot, slot_index) : NULL,
+            slot_eids ? &g_array_index (slot_eids, QmiSlotEidElement, slot_index) : NULL,
+            &sim_type, &iccid, &eid, &error)) {
+        if (error)
+            mm_obj_warn (self, "couldn't read SIM identifiers for slot %u: %s", slot_index + 1, error->message);
+        return NULL;
+    }
+
+    return mm_sim_qmi_new_initialized (MM_BASE_MODEM (self),
+                                       TRUE, /* slot status requires UIM */
+                                       slot_index + 1,
+                                       status->logical_slot,
+                                       status->physical_slot_status == QMI_UIM_SLOT_STATE_ACTIVE,
+                                       sim_type,
+                                       iccid,
+                                       NULL, /* IMSI */
+                                       eid,
+                                       NULL, /* operator identifier */
+                                       NULL, /* operator name */
+                                       NULL); /* emergency numbers */
+}
+
 static void
 uim_get_slot_status_ready (QmiClientUim *client,
                            GAsyncResult *res,
@@ -3377,92 +3413,32 @@ uim_get_slot_status_ready (QmiClientUim *client,
         return;
     }
 
-    /* Store the slot status before loading all sim slots.
-     * We will use this to check if a hotswap requires a reprobe. */
-    if (priv->slots_status)
-        g_array_unref (priv->slots_status);
-    priv->slots_status = g_array_ref (physical_slots);
-
-    /* It's fine if we don't have EID information, but it should be well-formed if present. If it's malformed,
-     * there is probably a modem firmware bug. */
-    if (qmi_message_uim_get_slot_status_output_get_physical_slot_information (output, &ext_information, NULL) &&
-        qmi_message_uim_get_slot_status_output_get_slot_eid (output, &slot_eids, NULL) &&
-        (ext_information->len != physical_slots->len || slot_eids->len != physical_slots->len)) {
-        g_task_return_new_error (task,
-                                 MM_CORE_ERROR,
-                                 MM_CORE_ERROR_FAILED,
+    qmi_message_uim_get_slot_status_output_get_physical_slot_information (output, &ext_information, NULL);
+    qmi_message_uim_get_slot_status_output_get_slot_eid (output, &slot_eids, NULL);
+    if ((ext_information && ext_information->len != physical_slots->len) ||
+        (slot_eids && slot_eids->len != physical_slots->len)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
                                  "UIM Get Slot Status returned malformed response");
         g_object_unref (task);
         return;
     }
 
+    /* Keep the physical slot status to detect changes in subsequent indications. */
+    g_clear_pointer (&priv->slots_status, g_array_unref);
+    priv->slots_status = g_array_ref (physical_slots);
+
     ctx->sim_slots = g_ptr_array_new_full (physical_slots->len, (GDestroyNotify) sim_slot_free);
 
     for (i = 0; i < physical_slots->len; i++) {
-        QmiPhysicalSlotStatusSlot      *slot_status;
-        QmiPhysicalSlotInformationSlot *slot_info;
-        MMBaseSim                      *sim;
-        g_autofree gchar               *raw_iccid = NULL;
-        g_autofree gchar               *iccid = NULL;
-        g_autofree gchar               *eid = NULL;
-        g_autoptr(GError)               inner_error = NULL;
-        gboolean                        sim_active = FALSE;
+        QmiPhysicalSlotStatusSlot *slot_status;
+        MMBaseSim                 *sim;
 
-        /* Store active slot info */
         slot_status = &g_array_index (physical_slots, QmiPhysicalSlotStatusSlot, i);
         if (slot_status->physical_slot_status == QMI_UIM_SLOT_STATE_ACTIVE) {
-            sim_active = TRUE;
             ctx->active_logical_id = slot_status->logical_slot;
             ctx->active_slot_number = i + 1;
         }
-
-        if (!slot_status->iccid->len) {
-            mm_obj_dbg (self, "not creating SIM object: no SIM in slot %u", i + 1);
-            g_ptr_array_add (ctx->sim_slots, NULL);
-            continue;
-        }
-
-        /* This is supposed to be BCD, but some carriers have non-spec-compliant ICCIDs that use
-         * A-F characters as part of the operator-specific part of the ICCID. Parse it as hex and
-         * let mm_3gpp_parse_iccid take care of handling the A-F characters properly. */
-        raw_iccid = mm_utils_bin2hexstr ((const guint8 *)slot_status->iccid->data, slot_status->iccid->len);
-        if (!raw_iccid) {
-            mm_obj_warn (self, "not creating SIM object: failed to convert ICCID from BCD");
-            g_ptr_array_add (ctx->sim_slots, NULL);
-            continue;
-        }
-
-        iccid = mm_3gpp_parse_iccid (raw_iccid, &inner_error);
-        if (!iccid) {
-            mm_obj_warn (self, "not creating SIM object: couldn't parse SIM iccid: %s", inner_error->message);
-            g_ptr_array_add (ctx->sim_slots, NULL);
-            continue;
-        }
-
-        if (ext_information && slot_eids) {
-            slot_info = &g_array_index (ext_information, QmiPhysicalSlotInformationSlot, i);
-            if (slot_info->is_euicc) {
-                QmiSlotEidElement *slot_eid_element;
-
-                slot_eid_element = &g_array_index (slot_eids, QmiSlotEidElement, i);
-                if (slot_eid_element->eid->len)
-                    eid = mm_decode_eid (slot_eid_element->eid->data, slot_eid_element->eid->len);
-                if (!eid)
-                    mm_obj_dbg (self, "SIM in slot %d is marked as eUICC, but has malformed EID", i + 1);
-            }
-        }
-
-        sim = mm_sim_qmi_new_initialized (MM_BASE_MODEM (self),
-                                          TRUE, /* consider DMS UIM deprecated if we're creating SIM slots */
-                                          i + 1, /* slot number is the array index starting at 1 */
-                                          slot_status->logical_slot,
-                                          sim_active,
-                                          iccid,
-                                          NULL,  /* imsi unknown */
-                                          eid,   /* may be NULL, which is fine */
-                                          NULL,  /* operator id unknown */
-                                          NULL,  /* operator name unknown */
-                                          NULL); /* emergency numbers unknown */
+        sim = create_sim_from_slot_status (MM_SHARED_QMI (self), i, slot_status, ext_information, slot_eids);
         g_ptr_array_add (ctx->sim_slots, sim);
     }
     g_assert_cmpuint (ctx->sim_slots->len, ==, physical_slots->len);
@@ -3751,50 +3727,6 @@ uim_refresh_indication_cb (QmiClientUim                  *client,
 /*****************************************************************************/
 /* UIM slot status indication handling */
 
-/* Modifies the sim at slot == index+1, based on the content of slot_status.
- * Primarily used when a hotswap occurs on the inactive slot */
-static void
-update_sim_from_slot_status (MMSharedQmi               *self,
-                             QmiPhysicalSlotStatusSlot *slot_status,
-                             guint                      slot_index)
-{
-    g_autoptr(MMBaseSim)  sim = NULL;
-    g_autofree gchar     *raw_iccid = NULL;
-    g_autofree gchar     *iccid = NULL;
-    g_autoptr(GError)     inner_error = NULL;
-
-    mm_obj_dbg (self, "Updating sim at slot %d", slot_index + 1);
-    /* If sim is not present, ask mm_iface_modem to clear the sim object */
-    if (slot_status->physical_card_status != QMI_UIM_PHYSICAL_CARD_STATE_PRESENT) {
-        mm_iface_modem_modify_sim (MM_IFACE_MODEM (self), slot_index, NULL);
-        return;
-    }
-
-    raw_iccid = mm_utils_bin2hexstr ((const guint8 *)slot_status->iccid->data, slot_status->iccid->len);
-    if (!raw_iccid) {
-        mm_obj_warn (self, "not creating SIM object: failed to convert ICCID from BCD");
-        return;
-    }
-    iccid = mm_3gpp_parse_iccid (raw_iccid, &inner_error);
-    if (!iccid) {
-        mm_obj_warn (self, "not creating SIM object: couldn't parse SIM iccid: %s", inner_error->message);
-        return;
-    }
-    sim = mm_sim_qmi_new_initialized (MM_BASE_MODEM (self),
-                                      TRUE,                              /* consider DMS UIM deprecated if we're creating SIM slots */
-                                      slot_index + 1,                    /* slot number is the array index starting at 1 */
-                                      slot_status->logical_slot,
-                                      slot_status->physical_slot_status, /* is_active */
-                                      iccid,
-                                      NULL,  /* imsi unknown */
-                                      NULL,  /* eid unknown */
-                                      NULL,  /* operator id unknown */
-                                      NULL,  /* operator name unknown */
-                                      NULL); /* emergency numbers unknown */
-
-    mm_iface_modem_modify_sim (MM_IFACE_MODEM (self), slot_index, sim);
-}
-
 /* Checks for equality of two slots. */
 static gboolean
 slot_status_equal (QmiPhysicalSlotStatusSlot *slot_a,
@@ -3859,6 +3791,8 @@ uim_slot_status_indication_cb (QmiClientUim                     *client,
                                MMSharedQmi                      *self)
 {
     GArray            *new_slots_status = NULL;
+    GArray            *ext_information = NULL;
+    GArray            *slot_eids = NULL;
     Private           *priv;
     guint              i;
     g_autoptr(GError)  error = NULL;
@@ -3892,6 +3826,13 @@ uim_slot_status_indication_cb (QmiClientUim                     *client,
         return;
     }
 
+    qmi_indication_uim_slot_status_output_get_physical_slot_information (output, &ext_information, NULL);
+    qmi_indication_uim_slot_status_output_get_slot_eid (output, &slot_eids, NULL);
+    if (ext_information && ext_information->len != new_slots_status->len)
+        ext_information = NULL;
+    if (slot_eids && slot_eids->len != new_slots_status->len)
+        slot_eids = NULL;
+
     /* An inactive slot changed, we won't be reprobing the modem.
      * Instead, we will ask mm_iface_modem to update the sim object.
      * Iterate over each slot to identify the slots that changed state.*/
@@ -3903,8 +3844,11 @@ uim_slot_status_indication_cb (QmiClientUim                     *client,
         new_slot = &g_array_index (new_slots_status, QmiPhysicalSlotStatusSlot, i);
 
         if (!slot_status_equal (old_slot, new_slot)) {
+            g_autoptr(MMBaseSim) sim = NULL;
+
             mm_obj_dbg (self, "Slot %d (inactive) had a status change. Will update sims, but not reprobe", i + 1);
-            update_sim_from_slot_status (self, new_slot, i);
+            sim = create_sim_from_slot_status (self, i, new_slot, ext_information, slot_eids);
+            mm_iface_modem_modify_sim (MM_IFACE_MODEM (self), i, sim);
         }
     }
 

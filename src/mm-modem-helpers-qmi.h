@@ -231,6 +231,17 @@ GArray *mm_firmware_unique_id_to_qmi_unique_id (const gchar  *unique_id,
                                                 GError      **error);
 
 /*****************************************************************************/
+/* UIM slot status, shared by the query and the indication */
+
+gboolean mm_qmi_uim_get_slot_identifiers (const QmiPhysicalSlotStatusSlot      *status,
+                                          const QmiPhysicalSlotInformationSlot *info,
+                                          const QmiSlotEidElement              *slot_eid,
+                                          MMSimType                            *sim_type,
+                                          gchar                               **iccid,
+                                          gchar                               **eid,
+                                          GError                              **error);
+
+/*****************************************************************************/
 /* Common UIM Get Card Status parsing */
 
 guint mm_qmi_uim_get_logical_slot (GArray *cards, guint16 primary, GError **error);
