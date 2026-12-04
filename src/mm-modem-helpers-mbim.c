@@ -1790,6 +1790,29 @@ build_capabilities (GVariant *array, GError **error)
 }
 
 MbimMessage *
+mm_mbim_uicc_apdu_request (guint    channel,
+                           GBytes  *command,
+                           GError **error)
+{
+    const guint8 *data;
+    gsize         size;
+
+    data = g_bytes_get_data (command, &size);
+    /* The device rebuilds the class byte from these fields. It can represent
+     * secure messaging without header authentication, but no chaining. */
+    if (size < 4 || size > 261 || (data[0] & ~0x88)) {
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                             "APDU class or length unsupported by MBIM");
+        return NULL;
+    }
+    return mbim_message_ms_uicc_low_level_access_apdu_set_new (
+        channel,
+        (data[0] & 0x08) ? MBIM_UICC_SECURE_MESSAGING_NO_HDR_AUTH : MBIM_UICC_SECURE_MESSAGING_NONE,
+        (data[0] & 0x80) ? MBIM_UICC_CLASS_BYTE_TYPE_EXTENDED : MBIM_UICC_CLASS_BYTE_TYPE_INTER_INDUSTRY,
+        size, data, error);
+}
+
+MbimMessage *
 mm_mbim_uicc_control_request (const MMUiccControl *control, GError **error)
 {
     switch (control->operation) {

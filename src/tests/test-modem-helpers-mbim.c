@@ -198,6 +198,54 @@ uicc_reply (guint32 cid, const guint8 *info, guint32 size)
 }
 
 static void
+test_uicc_apdu (void)
+{
+    static const struct {
+        guint8                  cla;
+        guint                   channel;
+        MbimUiccSecureMessaging security;
+        MbimUiccClassByteType   type;
+    } cases[] = {
+        { 0x00,  1, MBIM_UICC_SECURE_MESSAGING_NONE,        MBIM_UICC_CLASS_BYTE_TYPE_INTER_INDUSTRY },
+        { 0x08, 19, MBIM_UICC_SECURE_MESSAGING_NO_HDR_AUTH, MBIM_UICC_CLASS_BYTE_TYPE_INTER_INDUSTRY },
+        { 0x80,  4, MBIM_UICC_SECURE_MESSAGING_NONE,        MBIM_UICC_CLASS_BYTE_TYPE_EXTENDED },
+        { 0x88,  3, MBIM_UICC_SECURE_MESSAGING_NO_HDR_AUTH, MBIM_UICC_CLASS_BYTE_TYPE_EXTENDED },
+    };
+    static const guint8 unsupported[] = { 0x04, 0x0c, 0x10, 0x84 };
+    guint               i;
+
+    for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+        const guint8           apdu[] = { cases[i].cla, 0xca, 0, 0, 2, 0xde, 0xad };
+        const guint32          fields[] = { GUINT32_TO_LE (cases[i].channel), GUINT32_TO_LE (cases[i].security),
+                                            GUINT32_TO_LE (cases[i].type), GUINT32_TO_LE (sizeof (apdu)), GUINT32_TO_LE (20) };
+        g_autoptr(GBytes)      command = g_bytes_new (apdu, sizeof (apdu));
+        g_autoptr(MbimMessage) request = NULL;
+        g_autoptr(GError)      error = NULL;
+        const guint8          *data;
+        guint32                size;
+
+        request = mm_mbim_uicc_apdu_request (cases[i].channel, command, &error);
+        g_assert_no_error (error);
+        g_assert_cmpuint (mbim_message_command_get_cid (request), ==, MBIM_CID_MS_UICC_LOW_LEVEL_ACCESS_APDU);
+        data = mbim_message_command_get_raw_information_buffer (request, &size);
+        g_assert_cmpuint (size, >=, sizeof (fields) + sizeof (apdu));
+        g_assert_cmpmem (data, sizeof (fields), fields, sizeof (fields));
+        g_assert_cmpmem (data + sizeof (fields), sizeof (apdu), apdu, sizeof (apdu));
+    }
+
+    for (i = 0; i < G_N_ELEMENTS (unsupported); i++) {
+        const guint8           apdu[] = { unsupported[i], 0xca, 0, 0 };
+        g_autoptr(GBytes)      command = g_bytes_new (apdu, sizeof (apdu));
+        g_autoptr(MbimMessage) request = NULL;
+        g_autoptr(GError)      error = NULL;
+
+        request = mm_mbim_uicc_apdu_request (1, command, &error);
+        g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED);
+        g_assert_null (request);
+    }
+}
+
+static void
 test_uicc_controls (void)
 {
     static const guint8 atr_info[] = { 4, 0, 0, 0, 8, 0, 0, 0, 0x3b, 0x80, 0x00, 0x01 };
@@ -283,6 +331,7 @@ int main (int argc, char **argv)
     setlocale (LC_ALL, "");
 
     g_test_init (&argc, &argv, NULL);
+    g_test_add_func ("/MM/MBIM/UICC/apdu", test_uicc_apdu);
     g_test_add_func ("/MM/MBIM/UICC/controls", test_uicc_controls);
 
     for (i = 0; i < G_N_ELEMENTS (signal_tests); i++) {

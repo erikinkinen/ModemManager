@@ -206,18 +206,7 @@ uicc_command (MMBaseSim *sim, GTask *task)
             size, data, cmd->p2, UICC_CLIENT_CHANNEL_GROUP, &error);
         break;
     case MM_UICC_SEND:
-        data = g_bytes_get_data (cmd->data, &size);
-        /* The device builds the class byte from these two enums. It cannot
-         * carry command chaining or other secure messaging modes. */
-        if ((data[0] & ~0x88) || size > 261) {
-            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                     "APDU class or length unsupported by MBIM");
-            return;
-        }
-        request = mbim_message_ms_uicc_low_level_access_apdu_set_new (
-            cmd->channel, (data[0] & 0x08) ? MBIM_UICC_SECURE_MESSAGING_NO_HDR_AUTH : MBIM_UICC_SECURE_MESSAGING_NONE,
-            (data[0] & 0x80) ? MBIM_UICC_CLASS_BYTE_TYPE_EXTENDED : MBIM_UICC_CLASS_BYTE_TYPE_INTER_INDUSTRY,
-            size, data, &error);
+        request = mm_mbim_uicc_apdu_request (cmd->channel, cmd->data, &error);
         break;
     case MM_UICC_CLOSE:
         request = mbim_message_ms_uicc_low_level_access_close_channel_set_new (

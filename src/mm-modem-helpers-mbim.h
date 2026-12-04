@@ -197,6 +197,7 @@ GError *mm_error_from_mbim_nw_error (MbimNwError nw_error,
                                      gpointer    log_object);
 MMNetworkError mm_modem_nw_error_from_mbim_nw_error (MbimNwError nw_error);
 
+MbimMessage *mm_mbim_uicc_apdu_request     (guint channel, GBytes *command, GError **error);
 MbimMessage *mm_mbim_uicc_control_request  (const MMUiccControl *control, GError **error);
 GVariant    *mm_mbim_uicc_control_response (const MMUiccControl *control, const MbimMessage *reply, GError **error);
 
