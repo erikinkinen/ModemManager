@@ -13,6 +13,8 @@
  * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
  */
 
+#include <string.h>
+
 #include "mm-modem-mtk-soc.h"
 
 gboolean
@@ -37,4 +39,23 @@ mm_mtk_soc_registration_allowed (MMModem3gppRegistrationState state,
     default:
         return FALSE;
     }
+}
+
+gboolean
+mm_mtk_soc_apn_matches (const gchar *requested,
+                       const gchar *reported)
+{
+    gsize len;
+
+    if (!requested || !*requested || !reported)
+        return FALSE;
+    len = strlen (requested);
+    if (g_ascii_strncasecmp (requested, reported, len))
+        return FALSE;
+
+    /* With home routing, a visited network can report the home operator's
+     * APN suffix. Require a complete operator identifier if present. */
+    return !reported[len] ||
+           g_regex_match_simple ("\\A\\.mnc[0-9]{3}\\.mcc(?!000)[0-9]{3}\\.gprs\\z",
+                                 reported + len, G_REGEX_CASELESS, 0);
 }

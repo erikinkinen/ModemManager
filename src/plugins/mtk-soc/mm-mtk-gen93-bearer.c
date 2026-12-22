@@ -29,6 +29,7 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-log-object.h"
+#include "mm-modem-helpers.h"
 
 typedef struct {
     MMBroadbandBearer parent;
@@ -152,7 +153,7 @@ parse_dns (Activation *act, const gchar *str, gchar **dns1, gchar **dns2)
         !mm_get_uint_from_match_info (info, 1, &cid) || cid != act->aid)
         return FALSE;
     name = g_match_info_fetch (info, 2);
-    if (g_ascii_strcasecmp (name, act->apn))
+    if (!mm_mtk_soc_apn_matches (act->apn, name))
         return FALSE;
     *dns1 = g_match_info_fetch (info, 3);
     *dns2 = g_match_info_fetch (info, 4);

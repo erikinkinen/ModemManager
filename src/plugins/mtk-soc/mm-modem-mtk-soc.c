@@ -26,6 +26,7 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-log-object.h"
+#include "mm-modem-helpers.h"
 
 typedef MMBroadbandModemClass MMModemMtkSocClass;
 static void modem_iface_init (MMIfaceModemInterface *iface);

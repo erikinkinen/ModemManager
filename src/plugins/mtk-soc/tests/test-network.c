@@ -34,6 +34,23 @@ test_registration (void)
 }
 
 static void
+test_apn (void)
+{
+    g_assert_true (mm_mtk_soc_apn_matches ("ims", "IMS"));
+    g_assert_true (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs"));
+    g_assert_true (mm_mtk_soc_apn_matches ("ims", "IMS.MNC123.MCC999.GPRS"));
+    g_assert_true (mm_mtk_soc_apn_matches ("ip.test", "ip.test.mnc000.mcc001.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", NULL));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims2"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ip.mnc001.mcc001.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc01.mcc001.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc000.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc00X.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs.extra"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs\n"));
+}
+
+static void
 test_platform (void)
 {
     const gchar *soc[] = { "mt6763-md1", NULL };
@@ -56,5 +73,6 @@ main (int argc, char **argv)
     g_test_init (&argc, &argv, NULL);
     g_test_add_func ("/mtk-soc/platform", test_platform);
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
+    g_test_add_func ("/mtk-soc/network/apn", test_apn);
     return g_test_run ();
 }
