@@ -1,0 +1,238 @@
+/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/*
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details:
+ *
+ * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
+ */
+
+/* MediaTek SoC modem and subscription management. */
+
+#include <config.h>
+#include <string.h>
+
+#include "mm-modem-mtk-soc.h"
+#include "mm-modem-mtk-soc-private.h"
+#include "mm-mtk-gen93-bearer.h"
+#include "mm-base-modem-at.h"
+#include "mm-broadband-bearer.h"
+#include "mm-iface-modem.h"
+#include "mm-iface-modem-3gpp.h"
+#include "mm-log-object.h"
+
+typedef MMBroadbandModemClass MMModemMtkSocClass;
+static void modem_iface_init (MMIfaceModemInterface *iface);
+static void modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface);
+
+G_DEFINE_TYPE_WITH_CODE (MMModemMtkSoc, mm_modem_mtk_soc, MM_TYPE_BROADBAND_MODEM,
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, modem_iface_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, modem_3gpp_iface_init))
+
+static void
+lock_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_int (task, mm_parse_cpin_response (str, TRUE));
+    g_object_unref (task);
+}
+
+static void
+sim_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    mm_base_modem_at_command_finish (modem, res, &error);
+    if (error) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    ((MMModemMtkSoc *) modem)->sim_initialized = TRUE;
+    mm_base_modem_at_command (modem, "+CPIN?", 10, FALSE, (GAsyncReadyCallback) lock_ready, task);
+}
+
+static void
+load_unlock_required (MMIfaceModem *self, gboolean last, GCancellable *cancellable,
+                      GAsyncReadyCallback callback, gpointer data)
+{
+    GTask *task = g_task_new (self, cancellable, callback, data);
+
+    /* Initial +CFUN: 0 leaves CPIN busy even with an empty slot. */
+    if (!((MMModemMtkSoc *) self)->sim_initialized)
+        mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN=1", 20, FALSE,
+                                  (GAsyncReadyCallback) sim_ready, task);
+    else
+        mm_base_modem_at_command (MM_BASE_MODEM (self), "+CPIN?", 10, FALSE,
+                                  (GAsyncReadyCallback) lock_ready, task);
+}
+
+static MMModemLock
+load_unlock_required_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    gssize value = g_task_propagate_int (G_TASK (res), error);
+
+    return value < 0 ? MM_MODEM_LOCK_UNKNOWN : (MMModemLock) value;
+}
+
+static void
+load_power_state (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    /* CFUN can report full functionality while both radios are off. */
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN?", 5, FALSE, callback, data);
+}
+
+static MMModemPowerState
+load_power_state_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    const gchar *str = mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
+
+    if (!str)
+        return MM_MODEM_POWER_STATE_UNKNOWN;
+    if (g_str_equal (str, "+EFUN: 1"))
+        return MM_MODEM_POWER_STATE_ON;
+    if (g_str_equal (str, "+EFUN: 0"))
+        return MM_MODEM_POWER_STATE_LOW;
+    g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Unknown MediaTek SoC modem radio state");
+    return MM_MODEM_POWER_STATE_UNKNOWN;
+}
+
+static void
+power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=1", 30, FALSE, callback, data);
+}
+
+static void
+power_down (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=0", 30, FALSE, callback, data);
+}
+
+static gboolean
+power_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    return mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error) != NULL;
+}
+
+typedef struct {
+    MMModem3gppPacketServiceState expected;
+    gint64 deadline;
+} PacketRequest;
+
+static gboolean refresh_packet_state (GTask *task);
+
+static void
+packet_state_checked (MMIfaceModem3gpp *self, GAsyncResult *res, GTask *task)
+{
+    PacketRequest *request = g_task_get_task_data (task);
+    MMModem3gppPacketServiceState state;
+    GError *error = NULL;
+
+    mm_iface_modem_3gpp_run_registration_checks_finish (self, res, &error);
+    g_object_get (self, MM_IFACE_MODEM_3GPP_PACKET_SERVICE_STATE, &state, NULL);
+    if (error)
+        g_task_return_error (task, error);
+    else if (state == request->expected)
+        g_task_return_boolean (task, TRUE);
+    else if (g_get_monotonic_time () >= request->deadline)
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "MediaTek SoC modem packet registration timed out");
+    else {
+        g_timeout_add_seconds (2, (GSourceFunc) refresh_packet_state, task);
+        return;
+    }
+    g_object_unref (task);
+}
+
+static gboolean
+refresh_packet_state (GTask *task)
+{
+    MMIfaceModem3gpp *self = g_task_get_source_object (task);
+
+    mm_iface_modem_3gpp_run_registration_checks (self, (GAsyncReadyCallback) packet_state_checked, task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+packet_requested (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    mm_base_modem_at_sequence_finish (modem, res, NULL, &error);
+    if (error) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    /* EGTYPE acknowledges immediately. The first EDGE registration can
+     * outlast the generic attach wait and provides no reliable URC. */
+    refresh_packet_state (task);
+}
+
+static void
+packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
+              GAsyncReadyCallback callback, gpointer data)
+{
+    static const MMBaseModemAtCommand attach[] = {
+        { "+EDALLOW=1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
+        { "+EGTYPE=4", 30, FALSE, mm_base_modem_response_processor_no_result },
+        { NULL }
+    };
+    static const MMBaseModemAtCommand detach[] = {
+        { "+EGTYPE=5", 30, FALSE, mm_base_modem_response_processor_no_result_continue },
+        { "+EDALLOW=0", 10, FALSE, mm_base_modem_response_processor_no_result },
+        { NULL }
+    };
+
+    GTask *task = g_task_new (self, NULL, callback, data);
+    PacketRequest *request = g_new0 (PacketRequest, 1);
+
+    request->expected = state;
+    request->deadline = g_get_monotonic_time () + 40 * G_USEC_PER_SEC;
+    g_task_set_task_data (task, request, g_free);
+    mm_base_modem_at_sequence (MM_BASE_MODEM (self),
+                               state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED ? attach : detach,
+                               NULL, NULL, (GAsyncReadyCallback) packet_requested, task);
+}
+
+static gboolean
+packet_state_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
+{
+    iface->set_packet_service_state = packet_state;
+    iface->set_packet_service_state_finish = packet_state_finish;
+}
+
+static void
+modem_iface_init (MMIfaceModemInterface *iface)
+{
+    iface->load_unlock_required = load_unlock_required;
+    iface->load_unlock_required_finish = load_unlock_required_finish;
+    iface->load_power_state = load_power_state;
+    iface->load_power_state_finish = load_power_state_finish;
+    iface->modem_power_up = power_up;
+    iface->modem_power_up_finish = power_finish;
+    iface->modem_power_down = power_down;
+    iface->modem_power_down_finish = power_finish;
+    mm_mtk_gen93_setup_bearer (iface);
+}
+
+static void mm_modem_mtk_soc_class_init (MMModemMtkSocClass *klass) {}
+static void mm_modem_mtk_soc_init (MMModemMtkSoc *self) {}

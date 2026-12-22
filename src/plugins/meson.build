@@ -781,6 +781,30 @@ if plugins_options['mtk']
   }}
 endif
 
+# plugin: mtk-soc
+if plugins_options['mtk-soc']
+  mtk_soc_inc = include_directories('mtk-soc')
+  sources = files(
+    'mtk-soc/mm-plugin-mtk-soc.c',
+    'mtk-soc/mm-mtk-gen93-bearer.c',
+    'mtk-soc/mm-modem-mtk-soc.c',
+    'mtk-soc/mm-mtk-soc-network.c',
+  )
+
+  plugins += {'plugin-mtk-soc': {
+    'plugin': true,
+    'module': {'sources': sources, 'include_directories': plugins_incs + [mtk_soc_inc], 'c_args': '-DMM_MODULE_NAME="mtk-soc"'},
+    'test': {
+      'sources': files(
+        'mtk-soc/tests/test-network.c',
+        'mtk-soc/mm-mtk-soc-network.c',
+      ),
+      'include_directories': mtk_soc_inc,
+      'dependencies': [glib_deps, include_dep],
+    },
+  }}
+endif
+
 # plugin: nokia
 if plugins_options['nokia']
   sources = files(
