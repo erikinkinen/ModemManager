@@ -352,6 +352,15 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     mm_base_modem_at_command (modem, command, 10, FALSE, (GAsyncReadyCallback) profile_ready, task);
 }
 
+static gboolean
+is_ims_profile (MMBearerProperties *props)
+{
+    const gchar *apn = mm_bearer_properties_get_apn (props);
+
+    return (mm_bearer_properties_get_apn_type (props) & MM_BEARER_APN_TYPE_IMS) ||
+           (apn && (!g_ascii_strcasecmp (apn, "ims") || !g_ascii_strncasecmp (apn, "ims.mnc", 7)));
+}
+
 static void
 connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *primary,
               MMPortSerialAt *secondary, GCancellable *cancellable,
@@ -362,6 +371,14 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     GTask *task = g_task_new (self, cancellable, callback, data);
     Activation *act = g_new0 (Activation, 1);
     g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
+    /* This path programs type=default and binds the Internet CCMNI port.
+     * An IMS request must never be downgraded to an Internet bearer. */
+    if (is_ims_profile (props)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "MT6293 IMS needs a dedicated bearer");
+        g_object_unref (task);
+        return;
+    }
     act->port = mm_base_modem_get_best_data_port (MM_BASE_MODEM (modem), MM_PORT_TYPE_NET);
     act->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
     if (!act->port || !network_allowed (MM_BASE_MODEM (modem), act) || !apn ||
