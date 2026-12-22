@@ -652,6 +652,17 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
             op->step = READ_CONTEXT;
             break;
         case READ_CONTEXT:
+            /* On Gen93 the feature switch can leave unsolicited lines
+             * (including +EIMS) in the first poll. Discard that sample
+             * only. The next poll and the final pre-activation query
+             * must both be clean. Never discard a context record. */
+            if (op->explicit_at && !op->requested && !op->polls &&
+                str && *str && !strstr (str, "+CGCONTRDP") &&
+                !strstr (str, "+EIMSPDN") && !strstr (str, "+EIF:") &&
+                !strstr (str, "+CGEV:") && ims_control_allowed (op)) {
+                op->polls++;
+                break;
+            }
             if (!str || !*str) {
                 /* Wait ten seconds for automatic setup before an explicit
                  * AT activation. Never fall through to a second transport. */
