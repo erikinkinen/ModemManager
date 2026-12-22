@@ -16,11 +16,13 @@
 /* Native MediaTek SoC modem circuit-switched call control. */
 
 #include <config.h>
+#include <string.h>
 
 #include "mm-base-modem-at.h"
 #include "mm-call-at.h"
 #include "mm-call-list.h"
 #include "mm-call-mtk-soc.h"
+#include "mm-modem-helpers.h"
 
 typedef MMCallAt MMCallMtkSoc;
 typedef MMCallAtClass MMCallMtkSocClass;
@@ -53,6 +55,103 @@ single_call (MMBaseModem *modem, MMBaseCall *self)
         return FALSE;
     mm_call_list_foreach (list, count_other, &check);
     return !check.other;
+}
+
+/* Only one outgoing voice call can be attributed to this dial attempt.
+ * The modem may already have progressed to alerting or connected while
+ * the command response was missing. Never retry ATD on a timeout. */
+static gboolean
+recover_outgoing (MMBaseCall *self, const gchar *response)
+{
+    GList *calls = NULL;
+    MMCallInfo *info;
+    gboolean found = FALSE;
+
+    if (!response || !*response || strpbrk (response, "\r\n") ||
+        !mm_3gpp_parse_clcc_response (response, self, &calls, NULL))
+        return FALSE;
+    if (!calls || calls->next)
+        goto out;
+    info = calls->data;
+    if (!info->index || info->direction != MM_CALL_DIRECTION_OUTGOING ||
+        (info->state != MM_CALL_STATE_DIALING && info->state != MM_CALL_STATE_RINGING_OUT &&
+         info->state != MM_CALL_STATE_ACTIVE))
+        goto out;
+    if (mm_base_call_get_index (self) && mm_base_call_get_index (self) != info->index)
+        goto out;
+    if (info->number && info->number[0] &&
+        g_strcmp0 (mm_base_call_get_number (self), info->number))
+        goto out;
+    if (mm_base_call_get_state (self) != MM_CALL_STATE_DIALING)
+        goto out;
+    mm_base_call_set_index (self, info->index);
+    if (info->state != MM_CALL_STATE_DIALING)
+        mm_base_call_change_state (self, info->state, MM_CALL_STATE_REASON_UNKNOWN);
+    found = TRUE;
+out:
+    mm_3gpp_call_info_list_free (calls);
+    return found;
+}
+
+static void
+dial_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    MMBaseCall *self = g_task_get_source_object (task);
+    const gchar *response = mm_base_modem_at_command_finish (modem, res, NULL);
+    MMCallState state = mm_base_call_get_state (self);
+
+    if (state == MM_CALL_STATE_ACTIVE || state == MM_CALL_STATE_RINGING_OUT ||
+        (single_call (modem, self) && recover_outgoing (self, response)))
+        g_task_return_boolean (task, TRUE);
+    else
+        g_task_return_new_error (task, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT,
+                                 "MediaTek SoC modem did not confirm the outgoing call");
+    g_object_unref (task);
+}
+
+static void
+dial_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+    const gchar *response = mm_base_modem_at_command_finish (modem, res, &error);
+
+    if (g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT)) {
+        g_clear_error (&error);
+        mm_base_modem_at_command (modem, "+CLCC", 4, FALSE,
+                                  (GAsyncReadyCallback) dial_checked, task);
+        return;
+    }
+    if (error)
+        g_task_return_error (task, error);
+    else if (response && *response)
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "Unexpected MediaTek SoC modem dial response");
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+start_call (MMBaseCall *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer data)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+    g_autofree gchar *command = NULL;
+    MMIfacePortAt *port;
+    GError *error = NULL;
+    GTask *task = g_task_new (self, NULL, callback, data);
+
+    g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    port = mm_base_modem_peek_best_at_port (modem, &error);
+    if (!port) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    /* ATD normally completes before alerting. A 90-second wait on the
+     * only AT port blocks both call polling and the user's hang-up. */
+    command = g_strdup_printf ("ATD%s;", mm_gdbus_call_get_number (MM_GDBUS_CALL (self)));
+    mm_base_modem_at_command_full (modem, port, command, 12, FALSE, FALSE, cancellable,
+                                   (GAsyncReadyCallback) dial_ready, task);
 }
 
 static guint
@@ -231,6 +330,7 @@ mm_call_mtk_soc_class_init (MMCallMtkSocClass *klass)
     MMBaseCallClass *base = MM_BASE_CALL_CLASS (klass);
 
     base->unlisted_ringing = TRUE;
+    base->start = start_call;
     base->accept = accept_call;
     base->hangup = hangup_call;
 }
@@ -239,10 +339,7 @@ MMBaseCall *
 mm_call_mtk_soc_new (MMIfaceModemVoice *self, MMCallDirection direction, const gchar *number,
                     guint dtmf_tone_duration)
 {
-    if (direction == MM_CALL_DIRECTION_OUTGOING)
-        return mm_call_at_new (MM_BASE_MODEM (self), G_OBJECT (self), direction, number,
-                               dtmf_tone_duration, TRUE, TRUE, TRUE);
-
     return mm_call_at_new_for_type (mm_call_mtk_soc_get_type (), MM_BASE_MODEM (self), G_OBJECT (self),
-                                    direction, number, dtmf_tone_duration, FALSE, TRUE, TRUE);
+                                    direction, number, dtmf_tone_duration,
+                                    direction == MM_CALL_DIRECTION_OUTGOING, TRUE, TRUE);
 }
