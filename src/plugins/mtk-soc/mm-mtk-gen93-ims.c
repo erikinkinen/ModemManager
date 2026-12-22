@@ -40,10 +40,14 @@
 typedef enum {
     CHECK_REPORTING,
     CHECK_IDLE,
+    CHECK_DOMAIN,
+    CHECK_VOPS,
+    CHECK_CALLS,
     REPORT,
     SUBSCRIBE,
     ENABLE,
     READ_CONTEXT,
+    RECHECK_VOPS,
     READ_ADDRESS,
     DISABLE,
     UNSUBSCRIBE,
@@ -66,6 +70,7 @@ typedef struct {
     gboolean rejected;
     gboolean disconnect;
     gchar *proxies;
+    gchar *mapped_address;
 } ImsOperation;
 
 static gboolean
@@ -193,15 +198,33 @@ static void
 ims_mapping (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
 {
     ImsOperation *op = data;
+    g_autofree gchar *action = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *address = NULL;
+    struct in_addr ipv4;
     guint id;
 
     if (op->step < ENABLE || op->step >= DISABLE)
         return;
+    action = g_match_info_fetch (info, 2);
     if (!mm_get_uint_from_match_info (info, 1, &id) || mm_mtk_gen93_ccmni_id (id) == G_MAXUINT ||
-        (op->transaction != G_MAXUINT && op->transaction != id))
+        (op->transaction != G_MAXUINT && op->transaction != id) ||
+        !g_str_equal (action, "ifup")) {
         op->rejected = TRUE;
-    else
-        op->transaction = id;
+        return;
+    }
+    op->transaction = id;
+
+    /* A dual-stack link can announce IPv4 first. Only the IPv6 address
+     * from this transaction can corroborate the IMS context address. */
+    text = g_match_info_fetch (info, 3);
+    if (text && inet_pton (AF_INET, text, &ipv4) == 1)
+        return;
+    address = ims_address (text);
+    if (!address || (op->mapped_address && !g_str_equal (op->mapped_address, address)))
+        op->rejected = TRUE;
+    else if (!op->mapped_address)
+        op->mapped_address = g_steal_pointer (&address);
 }
 
 static gboolean
@@ -224,6 +247,7 @@ ims_operation_free (ImsOperation *op)
     g_clear_pointer (&op->mapping, g_regex_unref);
     g_clear_error (&op->failure);
     g_free (op->proxies);
+    g_free (op->mapped_address);
     g_free (op);
 }
 
@@ -264,7 +288,7 @@ ims_publish (GTask *task, const gchar *str)
     g_autoptr(MMBearerIpConfig) config = NULL;
     MMBearerConnectResult *result;
 
-    if (!local || !ims_link_matches (op->transaction))
+    if (!local || g_strcmp0 (local, op->mapped_address) || !ims_link_matches (op->transaction))
         return FALSE;
     env = g_strdup_printf ("DEV=" IMS_DEVICE "\nLOCAL=%s\nPCSCF_DISCOVERED=%s\nPCSCF_DISCOVERY=found\n",
                            local, op->proxies);
@@ -320,6 +344,30 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
             if (!str || *str)
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                    "IMS setup requires an idle modem");
+            op->step = CHECK_DOMAIN;
+            break;
+        case CHECK_DOMAIN:
+            /* TS 27.007 +CEVDP settings 2 and 3 allow both domains.
+             * Leave the user's preference and CS fallback untouched. */
+            if (!str || !g_regex_match_simple ("\\A\\+CEVDP: *[23]\\z", str, 0, 0))
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "MT6293 requires IMS and CS voice to be allowed");
+            op->step = CHECK_VOPS;
+            break;
+        case CHECK_VOPS:
+        case RECHECK_VOPS:
+            /* The second field reports the network indication. The first
+             * only controls unsolicited reporting. Neither proves IMS
+             * registration. Recheck after the asynchronous PDN wait. */
+            if (!str || !g_regex_match_simple ("\\A\\+CIREP: *[01], *1\\z", str, 0, 0))
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "No positive LTE IMS voice indication");
+            op->step = op->step == CHECK_VOPS ? CHECK_CALLS : READ_ADDRESS;
+            break;
+        case CHECK_CALLS:
+            if (!str || *str)
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "Cannot start IMS during a call");
             op->step = REPORT;
             break;
         case REPORT:
@@ -340,7 +388,7 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
                                                    "Missing or ambiguous IMS proxy information");
             else
-                op->step = READ_ADDRESS;
+                op->step = RECHECK_VOPS;
             break;
         case READ_ADDRESS:
             if (!op->rejected && !g_cancellable_is_cancelled (g_task_get_cancellable (task)) &&
@@ -368,10 +416,14 @@ ims_dispatch (GTask *task)
     static const gchar *const commands[] = {
         [CHECK_REPORTING] = "+CIREG?",
         [CHECK_IDLE]      = "+CGCONTRDP",
+        [CHECK_DOMAIN]    = "+CEVDP?",
+        [CHECK_VOPS]      = "+CIREP?",
+        [CHECK_CALLS]     = "+CLCC",
         [REPORT]          = "+CIREG=2",
         [SUBSCRIBE]       = "+EIMSPDN= \"onoff\", 1",
         [ENABLE]          = "+EIMS=1",
         [READ_CONTEXT]    = "+CGCONTRDP",
+        [RECHECK_VOPS]    = "+CIREP?",
         [DISABLE]         = "+EIMS=0",
         [UNSUBSCRIBE]     = "+EIMSPDN= \"onoff\", 0",
         [RESTORE]         = "+CIREG=0"
@@ -398,7 +450,8 @@ ims_dispatch (GTask *task)
         op->undo = UNSUBSCRIBE;
         op->event = g_regex_new ("\\r\\n\\+EIMSPDN: *\"([a-z]+)\"[^\\r\\n]*\\r\\n",
                                  G_REGEX_RAW | G_REGEX_CASELESS, 0, NULL);
-        op->mapping = g_regex_new ("\\r\\n\\+EIF: *([0-9]+), *ifup, *[^\\r\\n]+\\r\\n",
+        op->mapping = g_regex_new ("\\r\\n\\+EIF: *([0-9]+), *(ifup|ifdown)"
+                                   "(?:, *[0-9]+, *([0-9A-Fa-f:.]+))?(?:, *[^\\r\\n]*)?\\r\\n",
                                    G_REGEX_RAW, 0, NULL);
         mm_port_serial_at_add_unsolicited_msg_handler (op->primary, op->event, ims_event, op, NULL);
         mm_port_serial_at_add_unsolicited_msg_handler (op->primary, op->mapping, ims_mapping, op, NULL);
