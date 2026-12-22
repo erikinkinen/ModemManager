@@ -36,11 +36,11 @@
 
 #define IMS_DEVICE MM_MT6293_IMS_DEVICE
 #define IMS_ENV MM_MT6293_IMS_DIR "/imsd.env"
-#define IMS_AT_BEARER "/run/imsd-volla/at-bearer"
+#define IMS_AT_BEARER "/run/imsd/at-bearer"
 #define IMS_AT_CID "mt6293-ims-cid"
 #define IMS_OWNER "mt6293-ims-owner"
 #define IMS_SESSION "mt6293-ims-session"
-#define IMS_CONTROL "/run/imsd-volla/activate"
+#define IMS_CONTROL "/run/imsd/activate"
 
 typedef enum {
     CHECK_REPORTING,
@@ -397,8 +397,8 @@ ims_publish (GTask *task, const gchar *str)
 
 static void ims_dispatch (GTask *task);
 
-/* Only the supervisor that created this bearer can request a Gen93
- * activation. Keep all raw hardware access outside ModemManager. */
+/* imsd checks the bearer path before requesting Gen93 activation.
+ * Keep all raw hardware access outside ModemManager. */
 static gboolean
 ims_control_send (GTask *task)
 {
@@ -439,7 +439,7 @@ ims_control_poll (gpointer data)
                                            "Interrupted IMS activation");
     else if (g_get_monotonic_time () >= op->deadline)
         op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
-                                           "IMS supervisor timed out");
+                                           "Timed out waiting for imsd activation");
     else {
         len = g_socket_receive (op->control, reply, sizeof (reply), NULL, &error);
         if (len < 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
@@ -481,8 +481,8 @@ ims_at_selected (GTask *task)
     const gchar *path;
     gsize length;
 
-    /* Only the native supervisor creates this file in its private
-     * runtime directory, for the duration of a single Bearer.Connect. */
+    /* imsd creates this file in its private runtime directory for the
+     * duration of a single Bearer.Connect. */
     path = mm_base_bearer_get_path (MM_BASE_BEARER (g_task_get_source_object (task)));
     return path && *path && g_file_get_contents (IMS_AT_BEARER, &target, &length, NULL) &&
            length == strlen (path) && !memcmp (target, path, length);
