@@ -30,4 +30,7 @@ mm_mt6293_matches (const gchar **drivers)
     return drivers && g_strv_contains (drivers, MM_MT6293_DRIVER);
 }
 
+#define MM_MT6293_IMS_DEVICE "ccmni-ims0"
+#define MM_MT6293_IMS_DIR    "/run/mt6293-ims"
+
 #endif

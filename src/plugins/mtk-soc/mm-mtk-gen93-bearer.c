@@ -23,6 +23,7 @@
 #include "mm-modem-mtk-soc-private.h"
 #include "mm-mtk-gen93-bearer.h"
 #include "mm-mtk-gen93.h"
+#include "mm-mtk-gen93-ims.h"
 #include "mm-base-modem-at.h"
 #include "mm-bind.h"
 #include "mm-broadband-bearer.h"
@@ -369,16 +370,14 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     MMBearerProperties *props = mm_base_bearer_peek_config (MM_BASE_BEARER (self));
     const gchar *apn = mm_bearer_properties_get_apn (props);
     GTask *task = g_task_new (self, cancellable, callback, data);
-    Activation *act = g_new0 (Activation, 1);
-    g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
-    /* This path programs type=default and binds the Internet CCMNI port.
-     * An IMS request must never be downgraded to an Internet bearer. */
+    Activation *act;
+
     if (is_ims_profile (props)) {
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 "MT6293 IMS needs a dedicated bearer");
-        g_object_unref (task);
+        mm_mtk_gen93_ims_connect (MM_BASE_MODEM (modem), primary, props, task);
         return;
     }
+    act = g_new0 (Activation, 1);
+    g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
     act->port = mm_base_modem_get_best_data_port (MM_BASE_MODEM (modem), MM_PORT_TYPE_NET);
     act->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
     if (!act->port || !network_allowed (MM_BASE_MODEM (modem), act) || !apn ||
@@ -437,9 +436,16 @@ disconnect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialA
                  MMPortSerialAt *secondary, MMPort *port, guint cid,
                  GAsyncReadyCallback callback, gpointer data)
 {
-    g_autofree gchar *command = g_strdup_printf ("+EAPNACT=0,%u,1", cid);
+    GTask *task = g_task_new (self, NULL, callback, data);
+    g_autofree gchar *command = NULL;
+
+    if (is_ims_profile (mm_base_bearer_peek_config (MM_BASE_BEARER (self)))) {
+        mm_mtk_gen93_ims_disconnect (MM_BASE_MODEM (modem), task);
+        return;
+    }
+    command = g_strdup_printf ("+EAPNACT=0,%u,1", cid);
     mm_base_modem_at_command (MM_BASE_MODEM (modem), command, 30, FALSE,
-                              (GAsyncReadyCallback) deactivated, g_task_new (self, NULL, callback, data));
+                              (GAsyncReadyCallback) deactivated, task);
 }
 
 static gboolean

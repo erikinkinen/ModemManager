@@ -1,0 +1,480 @@
+/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/*
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details:
+ *
+ * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
+ */
+
+/* MT6293 automatic IMS PDN. The carrier owns the APN and P-CSCF.
+ * Bringing the link up says nothing about SIP registration or voice. */
+
+#include <config.h>
+#include <arpa/inet.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+#include "mm-mt6293.h"
+#include "mm-mtk-gen93.h"
+#include "mm-modem-mtk-soc.h"
+#include "mm-mtk-gen93-ims.h"
+#include "mm-base-modem-at.h"
+#include "mm-broadband-bearer.h"
+#include "mm-iface-modem.h"
+#include "mm-iface-modem-3gpp.h"
+#include "mm-modem-helpers.h"
+#include "mm-port-net.h"
+
+#define IMS_DEVICE MM_MT6293_IMS_DEVICE
+#define IMS_ENV MM_MT6293_IMS_DIR "/imsd.env"
+#define IMS_OWNER "mt6293-ims-owner"
+#define IMS_SESSION "mt6293-ims-session"
+
+typedef enum {
+    CHECK_REPORTING,
+    CHECK_IDLE,
+    REPORT,
+    SUBSCRIBE,
+    ENABLE,
+    READ_CONTEXT,
+    READ_ADDRESS,
+    DISABLE,
+    UNSUBSCRIBE,
+    RESTORE,
+    DONE
+} ImsStep;
+
+typedef struct {
+    MMBaseModem *modem;
+    MMPortSerialAt *primary;
+    GRegex *event;
+    GRegex *mapping;
+    gboolean allow_roaming;
+    ImsStep step;
+    ImsStep undo;
+    GError *failure;
+    guint polls;
+    guint cid;
+    guint transaction;
+    gboolean rejected;
+    gboolean disconnect;
+    gchar *proxies;
+} ImsOperation;
+
+static gboolean
+ims_profile_allowed (MMBearerProperties *props)
+{
+    const gchar *apn = mm_bearer_properties_get_apn (props);
+
+    return apn && !g_ascii_strcasecmp (apn, "ims") &&
+           mm_bearer_properties_get_apn_type (props) == MM_BEARER_APN_TYPE_IMS &&
+           mm_bearer_properties_get_ip_type (props) == MM_BEARER_IP_FAMILY_IPV4V6 &&
+           mm_bearer_properties_get_profile_id (props) == MM_3GPP_PROFILE_ID_UNKNOWN &&
+           !mm_bearer_properties_get_user (props) && !mm_bearer_properties_get_password (props);
+}
+
+static gboolean
+ims_network_allowed (MMBaseModem *modem, gboolean allow_roaming)
+{
+    g_autoptr(MmGdbusModem3gppSkeleton) skeleton = NULL;
+    MMModem3gppRegistrationState state;
+    const gchar *operator_code;
+
+    g_object_get (modem,
+                  MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &state,
+                  MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
+    if (!skeleton || !mm_mtk_soc_registration_allowed (state, allow_roaming) ||
+        mm_iface_modem_get_access_technologies (MM_IFACE_MODEM (modem)) != MM_MODEM_ACCESS_TECHNOLOGY_LTE)
+        return FALSE;
+    operator_code = mm_gdbus_modem3gpp_get_operator_code (MM_GDBUS_MODEM3GPP (skeleton));
+    return operator_code && mm_3gpp_parse_operator_id (operator_code, NULL, NULL, NULL, NULL);
+}
+
+/* Both colon notation and the decimal octets of +CGPIAF=0 occur on AT
+ * ports. Reformat from the binary address before writing an environment. */
+static gchar *
+ims_address (const gchar *text)
+{
+    struct in6_addr addr;
+    gchar canonical[INET6_ADDRSTRLEN];
+
+    if (!text || !*text)
+        return NULL;
+    if (inet_pton (AF_INET6, text, &addr) != 1) {
+        g_auto(GStrv) octets = g_strsplit (text, ".", 17);
+        guint i;
+
+        if (g_strv_length (octets) != 16)
+            return NULL;
+        for (i = 0; i < 16; i++) {
+            guint n;
+
+            if (!g_ascii_isdigit (*octets[i]) || !mm_get_uint_from_str (octets[i], &n) || n > 255)
+                return NULL;
+            addr.s6_addr[i] = n;
+        }
+    }
+    if (IN6_IS_ADDR_UNSPECIFIED (&addr) || IN6_IS_ADDR_LOOPBACK (&addr) ||
+        IN6_IS_ADDR_LINKLOCAL (&addr) || IN6_IS_ADDR_MULTICAST (&addr) ||
+        IN6_IS_ADDR_V4MAPPED (&addr) || IN6_IS_ADDR_V4COMPAT (&addr))
+        return NULL;
+    return g_strdup (inet_ntop (AF_INET6, &addr, canonical, sizeof (canonical)));
+}
+
+/* The MT6293 leaves address and gateway empty. Require its exact field
+ * layout. In particular never use a DNS server as a SIP proxy. */
+static gboolean
+ims_context (ImsOperation *op, const gchar *str)
+{
+    g_autoptr(GRegex) pattern = g_regex_new (
+        "\\A\\+CGCONTRDP: *([0-9]+),[0-9]+,\"([^\"]+)\","
+        "\"\",\"\",\"[0-9A-Fa-f:.]*\",\"[0-9A-Fa-f:.]*\","
+        "\"([0-9A-Fa-f:.]*)\"(?:,\"([0-9A-Fa-f:.]*)\")?(?:,[0-9,\"]*)?\\z", 0, 0, NULL);
+    g_autoptr(GMatchInfo) info = NULL;
+    g_autofree gchar *apn = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *a = NULL;
+    g_autofree gchar *b = NULL;
+
+    if (!str || !g_regex_match (pattern, str, 0, &info) ||
+        !mm_get_uint_from_match_info (info, 1, &op->cid) || !op->cid || op->cid > MM_MT6293_MAX_CID)
+        return FALSE;
+    apn = g_match_info_fetch (info, 2);
+    if (!mm_mtk_soc_apn_matches ("ims", apn))
+        return FALSE;
+    first = g_match_info_fetch (info, 3);
+    second = g_match_info_fetch (info, 4);
+    a = ims_address (first);
+    b = ims_address (second);
+    if (!a && !b)
+        return FALSE;
+    op->proxies = a && b && strcmp (a, b) ? g_strconcat (a, ",", b, NULL) : g_strdup (a ? a : b);
+    return TRUE;
+}
+
+static gchar *
+ims_local (guint expected, const gchar *str)
+{
+    g_autoptr(GRegex) pattern = g_regex_new (
+        "\\A\\+CGPADDR: *([0-9]+), *\"([0-9A-Fa-f:.]*)\"(?:, *\"([0-9A-Fa-f:.]*)\")?\\z", 0, 0, NULL);
+    g_autoptr(GMatchInfo) info = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    guint cid;
+
+    if (!str || !g_regex_match (pattern, str, 0, &info) ||
+        !mm_get_uint_from_match_info (info, 1, &cid) || cid != expected)
+        return NULL;
+    first = g_match_info_fetch (info, 2);
+    second = g_match_info_fetch (info, 3);
+    return ims_address (second && *second ? second : first);
+}
+
+static void
+ims_event (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
+{
+    ImsOperation *op = data;
+    g_autofree gchar *kind = g_match_info_fetch (info, 1);
+
+    /* A notify is a request, never proof the context exists. */
+    if (!g_ascii_strcasecmp (kind, "reject"))
+        op->rejected = TRUE;
+}
+
+static void
+ims_mapping (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
+{
+    ImsOperation *op = data;
+    guint id;
+
+    if (op->step < ENABLE || op->step >= DISABLE)
+        return;
+    if (!mm_get_uint_from_match_info (info, 1, &id) || mm_mtk_gen93_ccmni_id (id) == G_MAXUINT ||
+        (op->transaction != G_MAXUINT && op->transaction != id))
+        op->rejected = TRUE;
+    else
+        op->transaction = id;
+}
+
+static gboolean
+ims_link_matches (guint transaction)
+{
+    g_autofree gchar *value = NULL;
+    guint index;
+
+    return transaction != G_MAXUINT &&
+           g_file_get_contents ("/sys/class/net/" IMS_DEVICE "/ccmni_id", &value, NULL, NULL) &&
+           mm_get_uint_from_str (g_strstrip (value), &index) && mm_mtk_gen93_ccmni_matches (transaction, index);
+}
+
+static void
+ims_operation_free (ImsOperation *op)
+{
+    g_clear_object (&op->primary);
+    g_clear_object (&op->modem);
+    g_clear_pointer (&op->event, g_regex_unref);
+    g_clear_pointer (&op->mapping, g_regex_unref);
+    g_clear_error (&op->failure);
+    g_free (op->proxies);
+    g_free (op);
+}
+
+static void
+ims_release (MMBaseModem *modem)
+{
+    g_unlink (IMS_ENV);
+    g_object_set_data (G_OBJECT (modem), IMS_OWNER, NULL);
+    g_object_unref (modem);
+}
+
+static void
+ims_status_changed (MMBaseBearer *self, GParamSpec *pspec, gpointer unused)
+{
+    if (mm_base_bearer_get_status (self) == MM_BEARER_STATUS_DISCONNECTED)
+        g_object_set_data (G_OBJECT (self), IMS_SESSION, NULL);
+}
+
+static void
+ims_unwatch (ImsOperation *op)
+{
+    if (!op->event)
+        return;
+    mm_port_serial_at_add_unsolicited_msg_handler (op->primary, op->event, NULL, NULL, NULL);
+    mm_port_serial_at_add_unsolicited_msg_handler (op->primary, op->mapping, NULL, NULL, NULL);
+    mm_port_serial_at_enable_unsolicited_msg_handler (op->primary, op->mapping, FALSE);
+    mm_port_serial_at_enable_unsolicited_msg_handler (op->primary, op->event, FALSE);
+}
+
+static gboolean
+ims_publish (GTask *task, const gchar *str)
+{
+    ImsOperation *op = g_task_get_task_data (task);
+    GObject *bearer = g_task_get_source_object (task);
+    g_autofree gchar *local = ims_local (op->cid, str);
+    g_autofree gchar *env = NULL;
+    g_autoptr(MMPortNet) port = NULL;
+    g_autoptr(MMBearerIpConfig) config = NULL;
+    MMBearerConnectResult *result;
+
+    if (!local || !ims_link_matches (op->transaction))
+        return FALSE;
+    env = g_strdup_printf ("DEV=" IMS_DEVICE "\nLOCAL=%s\nPCSCF_DISCOVERED=%s\nPCSCF_DISCOVERY=found\n",
+                           local, op->proxies);
+    if (!g_file_set_contents_full (IMS_ENV, env, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &op->failure))
+        return FALSE;
+
+    port = mm_port_net_new (IMS_DEVICE);
+    config = mm_bearer_ip_config_new ();
+    mm_bearer_ip_config_set_method (config, MM_BEARER_IP_METHOD_STATIC);
+    mm_bearer_ip_config_set_address (config, local);
+    mm_bearer_ip_config_set_prefix (config, 128);
+    result = mm_bearer_connect_result_new (MM_PORT (port), NULL, config);
+    mm_bearer_connect_result_set_profile_id (result, op->cid);
+    ims_unwatch (op);
+    g_object_set_data_full (bearer, IMS_SESSION, g_object_ref (op->modem), (GDestroyNotify) ims_release);
+    g_signal_handlers_disconnect_by_func (bearer, ims_status_changed, NULL);
+    g_signal_connect (bearer, "notify::" MM_BASE_BEARER_STATUS, G_CALLBACK (ims_status_changed), NULL);
+    g_task_return_pointer (task, result, (GDestroyNotify) mm_bearer_connect_result_unref);
+    g_object_unref (task);
+    return TRUE;
+}
+
+static void ims_dispatch (GTask *task);
+
+static gboolean
+ims_poll (gpointer data)
+{
+    ims_dispatch (G_TASK (data));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    ImsOperation *op = g_task_get_task_data (task);
+    g_autoptr(GError) error = NULL;
+    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+
+    if (error && !op->failure)
+        op->failure = g_steal_pointer (&error);
+    if (op->step >= DISABLE) {
+        /* Even a failed disable must not strand the other subscriptions. */
+        op->step++;
+    } else if (!op->failure) {
+        switch (op->step) {
+        case CHECK_REPORTING:
+            if (!str || !g_regex_match_simple ("\\A\\+CIREG: *0, *0, *0\\z", str, 0, 0))
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "IMS registration or reporting already in use");
+            op->step = CHECK_IDLE;
+            break;
+        case CHECK_IDLE:
+            if (!str || *str)
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "IMS setup requires an idle modem");
+            op->step = REPORT;
+            break;
+        case REPORT:
+            op->step = SUBSCRIBE;
+            break;
+        case SUBSCRIBE:
+            op->step = ENABLE;
+            break;
+        case ENABLE:
+            op->step = READ_CONTEXT;
+            break;
+        case READ_CONTEXT:
+            if (!str || !*str) {
+                if (++op->polls >= 4)
+                    op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
+                                                       "No automatic IMS context");
+            } else if (!ims_context (op, str))
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                   "Missing or ambiguous IMS proxy information");
+            else
+                op->step = READ_ADDRESS;
+            break;
+        case READ_ADDRESS:
+            if (!op->rejected && !g_cancellable_is_cancelled (g_task_get_cancellable (task)) &&
+                ims_network_allowed (modem, op->allow_roaming) && ims_publish (task, str))
+                return;
+            if (!op->failure)
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                   "No matching IMS interface and address");
+            break;
+        default:
+            g_assert_not_reached ();
+        }
+        if (!op->failure && op->step == READ_CONTEXT && !op->rejected &&
+            !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+            g_timeout_add (5000, ims_poll, task);
+            return;
+        }
+    }
+    ims_dispatch (task);
+}
+
+static void
+ims_dispatch (GTask *task)
+{
+    static const gchar *const commands[] = {
+        [CHECK_REPORTING] = "+CIREG?",
+        [CHECK_IDLE]      = "+CGCONTRDP",
+        [REPORT]          = "+CIREG=2",
+        [SUBSCRIBE]       = "+EIMSPDN= \"onoff\", 1",
+        [ENABLE]          = "+EIMS=1",
+        [READ_CONTEXT]    = "+CGCONTRDP",
+        [DISABLE]         = "+EIMS=0",
+        [UNSUBSCRIBE]     = "+EIMSPDN= \"onoff\", 0",
+        [RESTORE]         = "+CIREG=0"
+    };
+    ImsOperation *op = g_task_get_task_data (task);
+    GObject *bearer = g_task_get_source_object (task);
+    g_autofree gchar *command = NULL;
+
+    if (op->step < DISABLE) {
+        if (!op->failure && (op->rejected || !ims_network_allowed (op->modem, op->allow_roaming) ||
+                             g_cancellable_is_cancelled (g_task_get_cancellable (task))))
+            op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                               "IMS setup interrupted");
+        if (op->failure)
+            op->step = op->undo;
+    }
+    /* Record ownership before each write. The modem may apply the
+     * request even if the final OK never reaches the host. */
+    switch (op->step) {
+    case REPORT:
+        op->undo = RESTORE;
+        break;
+    case SUBSCRIBE:
+        op->undo = UNSUBSCRIBE;
+        op->event = g_regex_new ("\\r\\n\\+EIMSPDN: *\"([a-z]+)\"[^\\r\\n]*\\r\\n",
+                                 G_REGEX_RAW | G_REGEX_CASELESS, 0, NULL);
+        op->mapping = g_regex_new ("\\r\\n\\+EIF: *([0-9]+), *ifup, *[^\\r\\n]+\\r\\n",
+                                   G_REGEX_RAW, 0, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (op->primary, op->event, ims_event, op, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (op->primary, op->mapping, ims_mapping, op, NULL);
+        break;
+    case ENABLE:
+        op->undo = DISABLE;
+        break;
+    case READ_ADDRESS:
+        command = g_strdup_printf ("+CGPADDR=%u", op->cid);
+        break;
+    case DONE:
+        ims_unwatch (op);
+        if (!op->disconnect)
+            g_object_set_data (G_OBJECT (op->modem), IMS_OWNER, NULL);
+        else if (!op->failure)
+            g_object_set_data (bearer, IMS_SESSION, NULL);
+        if (op->failure)
+            g_task_return_error (task, g_steal_pointer (&op->failure));
+        else
+            g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    default:
+        break;
+    }
+    mm_base_modem_at_command (op->modem, command ? command : commands[op->step], 5, FALSE,
+                              (GAsyncReadyCallback) ims_ready, task);
+}
+
+void
+mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary, MMBearerProperties *props, GTask *task)
+{
+    ImsOperation *op;
+
+    if (!ims_profile_allowed (props) ||
+        !ims_network_allowed (modem, mm_bearer_properties_get_allow_roaming (props))) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "A dedicated IMS profile on an allowed LTE network is required");
+        g_object_unref (task);
+        return;
+    }
+    if (g_object_get_data (G_OBJECT (modem), IMS_OWNER)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "MT6293 IMS is already in use");
+        g_object_unref (task);
+        return;
+    }
+    g_object_set_data (G_OBJECT (modem), IMS_OWNER, g_task_get_source_object (task));
+    op = g_new0 (ImsOperation, 1);
+    op->modem = g_object_ref (modem);
+    op->primary = g_object_ref (primary);
+    op->transaction = G_MAXUINT;
+    op->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
+    op->step = CHECK_REPORTING;
+    op->undo = DONE;
+    g_task_set_check_cancellable (task, FALSE);
+    g_task_set_task_data (task, op, (GDestroyNotify) ims_operation_free);
+    ims_dispatch (task);
+}
+
+void
+mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task)
+{
+    ImsOperation *op;
+
+    if (g_object_get_data (G_OBJECT (g_task_get_source_object (task)), IMS_SESSION) != modem) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "No MT6293 IMS session to release");
+        g_object_unref (task);
+        return;
+    }
+    g_unlink (IMS_ENV);
+    op = g_new0 (ImsOperation, 1);
+    op->modem = g_object_ref (modem);
+    op->disconnect = TRUE;
+    op->step = DISABLE;
+    g_task_set_task_data (task, op, (GDestroyNotify) ims_operation_free);
+    ims_dispatch (task);
+}
