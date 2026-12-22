@@ -116,6 +116,9 @@ gchar *mm_port_serial_at_command_finish       (MMPortSerialAt *self,
                                                GAsyncResult *res,
                                                GError **error);
 
+/* Disable raw AT dumps on ports carrying sensitive exchanges. */
+void mm_port_serial_at_disable_trace (MMPortSerialAt *self);
+
 /* Just for unit tests */
 void     mm_port_serial_at_set_flags (MMPortSerialAt *self,
                                       MMPortSerialAtFlag flags);

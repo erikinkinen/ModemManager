@@ -478,3 +478,14 @@ mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task)
     g_task_set_task_data (task, op, (GDestroyNotify) ims_operation_free);
     ims_dispatch (task);
 }
+
+gboolean
+mm_mtk_gen93_ims_active (MMBaseModem *modem)
+{
+    GObject *bearer = g_object_get_data (G_OBJECT (modem), IMS_OWNER);
+
+    return bearer && g_object_get_data (bearer, IMS_SESSION) == modem &&
+           mm_base_bearer_get_status (MM_BASE_BEARER (bearer)) == MM_BEARER_STATUS_CONNECTED &&
+           ims_network_allowed (modem, mm_bearer_properties_get_allow_roaming (
+               mm_base_bearer_peek_config (MM_BASE_BEARER (bearer))));
+}

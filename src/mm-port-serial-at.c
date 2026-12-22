@@ -55,6 +55,7 @@ struct _MMPortSerialAtPrivate {
     guint init_sequence_enabled;
     gchar **init_sequence;
     gboolean send_lf;
+    gboolean disable_trace;
 };
 
 /*****************************************************************************/
@@ -408,6 +409,12 @@ iface_port_at_command (MMIfacePortAt        *self,
 
 /*****************************************************************************/
 
+void
+mm_port_serial_at_disable_trace (MMPortSerialAt *self)
+{
+    self->priv->disable_trace = TRUE;
+}
+
 static void
 debug_log (MMPortSerial *self,
            const gchar  *prefix,
@@ -417,6 +424,8 @@ debug_log (MMPortSerial *self,
     static GString *debug = NULL;
     const  char    *s;
 
+    if (MM_PORT_SERIAL_AT (self)->priv->disable_trace)
+        return;
     if (!debug)
         debug = g_string_sized_new (256);
 

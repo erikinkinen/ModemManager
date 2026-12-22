@@ -24,4 +24,6 @@ void mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary,
                             MMBearerProperties *props, GTask *task);
 void mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task);
 
+gboolean mm_mtk_gen93_ims_active (MMBaseModem *modem);
+
 #endif

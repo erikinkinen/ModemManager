@@ -21,6 +21,9 @@
 #include "mm-modem-mtk-soc.h"
 #include "mm-modem-mtk-soc-private.h"
 #include "mm-mtk-gen93-bearer.h"
+#include "mm-mtk-soc-card.h"
+#include "mm-mtk-gen93-ims.h"
+#include "mm-mt6293.h"
 #include "mm-base-modem-at.h"
 #include "mm-broadband-bearer.h"
 #include "mm-iface-modem.h"
@@ -244,5 +247,17 @@ modem_iface_init (MMIfaceModemInterface *iface)
     mm_mtk_gen93_setup_bearer (iface);
 }
 
-static void mm_modem_mtk_soc_class_init (MMModemMtkSocClass *klass) {}
+static void
+setup_ports (MMBroadbandModem *self)
+{
+    MM_BROADBAND_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->setup_ports (self);
+    mm_mtk_soc_card_init (MM_BASE_MODEM (self), MM_MT6293_IMS_DIR, mm_mtk_gen93_ims_active);
+}
+
+static void
+mm_modem_mtk_soc_class_init (MMModemMtkSocClass *klass)
+{
+    MM_BROADBAND_MODEM_CLASS (klass)->setup_ports = setup_ports;
+}
+
 static void mm_modem_mtk_soc_init (MMModemMtkSoc *self) {}
