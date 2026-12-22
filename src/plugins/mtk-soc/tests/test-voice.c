@@ -1,0 +1,240 @@
+/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/*
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details:
+ *
+ * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
+ */
+
+/* Synthetic replies only. No modem, network or filesystem operations. */
+
+#include "mm-mt6293.h"
+#include "mm-mtk-gen93.h"
+#include "mm-modem-mtk-soc.h"
+#include "mm-mtk-soc-voice.h"
+
+#define IMS_PRIMARY 2
+#define SNAPSHOT "+CGSCONTRDP: 3, 2, 6, 0, 0"
+#define QUALITY "+CGEQOSRDP: 3, 1, 24, 24, 24, 24"
+#define STATE { .primary = IMS_PRIMARY, .primary_ebi = 5 }
+
+static gboolean
+event (MMMtkSocVoice *state, const gchar *text)
+{
+    g_autoptr(GRegex) regex = mm_mtk_soc_voice_event_regex ();
+    g_autoptr(GMatchInfo) info = NULL;
+    g_autofree gchar *line = g_strdup_printf ("\r\n+CGEV: %s\r\n", text);
+    gint start, end;
+
+    if (!g_regex_match (regex, line, 0, &info))
+        return FALSE;
+    g_assert_true (g_match_info_fetch_pos (info, 0, &start, &end));
+    /* The serial port removes matches before the generic parser runs. */
+    g_assert_cmpint (end, ==, start);
+    return mm_mtk_soc_voice_event (state, info);
+}
+
+static void
+test_modify (void)
+{
+    MMMtkSocVoice state = STATE;
+    g_autofree gchar *status = NULL;
+
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, ""));
+    g_assert_true (event (&state, "NW MODIFY 2,3,0"));
+    g_assert_false (state.active);
+    g_assert_true (mm_mtk_soc_voice_contexts (&state, SNAPSHOT "\r\n\r\n+CGSCONTRDP: 4,1,7"));
+    mm_mtk_soc_voice_qos (&state, "+CGEQOSRDP: 2,5,,,,\r\n" QUALITY);
+    g_assert_true (state.active);
+    status = mm_mtk_soc_voice_status (&state);
+    g_assert_cmpstr (status, ==, "active=1 dedicated=1 activations=0 modifications=1 "
+                     "deactivations=0 checks=2 failures=0 confirmations=1 releases=0 "
+                     "context_result=1 qos_result=1\n");
+    g_assert_true (event (&state, "ME MODIFY 3, 2, 0, 1"));
+    g_assert_false (state.active);
+    g_assert_cmpuint (state.modifications, ==, 2);
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, "+CGSCONTRDP: 4,1,7"));
+    g_assert_cmpuint (state.releases, ==, 1);
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, ""));
+    g_assert_cmpuint (state.releases, ==, 1);
+}
+
+static void
+test_activation (void)
+{
+    MMMtkSocVoice state = STATE;
+
+    g_assert_false (event (&state, "NW PDN ACT 2"));
+    g_assert_false (event (&state, "ME PDN DEACT 2"));
+    g_assert_false (event (&state, "NW DEACT IP,192.0.2.1,2"));
+    g_assert_false (event (&state, "NW ACT 1,3,0"));
+    g_assert_false (event (&state, "NW ACT 2,2,0"));
+    g_assert_false (event (&state, "NW ACT 2,0,0"));
+    g_assert_false (event (&state, "NW ACT 2,32,0"));
+    g_assert_false (event (&state, "NW ACT 2,3,0 extra"));
+    g_assert_false (event (&state, "NW ACT 2,3"));
+    g_assert_false (event (&state, "NW DEACT 2"));
+    g_assert_true (event (&state, "NW ACT 2,3,1"));
+    g_assert_false (state.dedicated);
+    g_assert_true (event (&state, "NW ACT 2,3,0,2"));
+    g_assert_cmpuint (state.activations, ==, 1);
+    g_assert_true (state.dedicated != 0);
+    g_assert_false (state.active);
+    /* CGSCONTRDP unavailable. Still require the announced secondary's
+     * actual negotiated QoS before it can count as voice. */
+    g_assert_true (mm_mtk_soc_voice_contexts (&state, NULL));
+    mm_mtk_soc_voice_qos (&state, "+CGEQOSRDP: 2,1\r\n+CGEQOSRDP: 3,5");
+    g_assert_false (state.active);
+    g_assert_true (mm_mtk_soc_voice_contexts (&state, NULL));
+    mm_mtk_soc_voice_qos (&state, QUALITY);
+    g_assert_true (state.active);
+    g_assert_false (event (&state, "NW DEACT 1,4,0"));
+    g_assert_true (state.active);
+    g_assert_true (event (&state, "ME DEACT 2,3,0"));
+    g_assert_cmpuint (state.releases, ==, 1);
+    g_assert_cmpuint (state.deactivations, ==, 1);
+    g_assert_false (state.active);
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, NULL));
+    g_assert_true (event (&state, "NW MODIFY 8,2,0"));
+    g_assert_cmpuint (state.modifications, ==, 0);
+    g_assert_true (event (&state, "NW ACT 2,3,0"));
+    g_assert_true (event (&state, "NW ACT 1,3,0"));
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, NULL));
+}
+
+static void
+test_invalid (void)
+{
+    const gchar *const bad_contexts[] = {
+        NULL, "OK", " ", "+CGSCONTRDP: 3,2", "+CGSCONTRDP: 3, 2, 0",
+        "+CGSCONTRDP: 2,2,6", "+CGSCONTRDP: 3,2,5", "+CGSCONTRDP: 3,2,16",
+        "+CGSCONTRDP: -1,2,6", "+CGSCONTRDP: 3,2,6,2", "+CGSCONTRDP: 3,2,6,bad",
+        SNAPSHOT "\r\n+CGSCONTRDP: 3,1,7", SNAPSHOT "\r\n+CGSCONTRDP: 4,2,6",
+        SNAPSHOT "\n+CGSCONTRDP: 4294967299,2,7", SNAPSHOT "\n+CGEV: NW MODIFY 2,3,0",
+    };
+    const gchar *const bad_qos[] = {
+        NULL, "OK", "+CGEQOSRDP: 3", "+CGEQOSRDP: 3,1junk",
+        "+CGEQOSRDP: 3,1,+1", "+CGEQOSRDP: 3,1,100\rERROR",
+        QUALITY "\r\n+CGEQOSRDP: 3,5", QUALITY "\n+CGEQOSRDP: 4,255",
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (bad_contexts); i++) {
+        MMMtkSocVoice state = STATE;
+
+        g_assert_true (mm_mtk_soc_voice_contexts (&state, SNAPSHOT));
+        mm_mtk_soc_voice_qos (&state, QUALITY);
+        g_assert_false (mm_mtk_soc_voice_contexts (&state, bad_contexts[i]));
+        g_assert_false (state.active);
+        g_assert_cmpuint (state.failures, ==, 1);
+        g_assert_cmpuint (state.releases, ==, 0);
+        g_assert_cmpint (state.context_result, ==, bad_contexts[i] ? MM_MTK_SOC_QUERY_MALFORMED : MM_MTK_SOC_QUERY_ERROR);
+    }
+    for (i = 0; i < G_N_ELEMENTS (bad_qos); i++) {
+        MMMtkSocVoice state = STATE;
+
+        g_assert_true (mm_mtk_soc_voice_contexts (&state, SNAPSHOT));
+        mm_mtk_soc_voice_qos (&state, bad_qos[i]);
+        g_assert_false (state.active);
+        g_assert_cmpuint (state.confirmations, ==, 0);
+        g_assert_cmpuint (state.failures, ==, 1);
+        g_assert_cmpint (state.qos_result, ==, bad_qos[i] ? MM_MTK_SOC_QUERY_MALFORMED : MM_MTK_SOC_QUERY_ERROR);
+    }
+}
+
+static void
+test_correlate (void)
+{
+    MMMtkSocVoice state = STATE;
+
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, "+CGSCONTRDP: 3,2,6,1"));
+    g_assert_true (event (&state, "NW MODIFY 3,2"));
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, "+CGSCONTRDP: 3,1,6"));
+    g_assert_cmpuint (state.modifications, ==, 0);
+    g_assert_true (event (&state, "NW MODIFY 3"));
+    g_assert_true (mm_mtk_soc_voice_contexts (&state, SNAPSHOT));
+    g_assert_cmpuint (state.modifications, ==, 1);
+    mm_mtk_soc_voice_qos (&state, "+CGEQOSRDP: 2,5\n+CGEQOSRDP: 4,1");
+    g_assert_false (state.active);
+    g_assert_true (mm_mtk_soc_voice_contexts (&state, SNAPSHOT));
+    mm_mtk_soc_voice_qos (&state, QUALITY);
+    g_assert_true (state.active);
+    g_assert_true (event (&state, "NW DEACT 2,4,0"));
+    g_assert_true (state.active);
+    g_assert_false (mm_mtk_soc_voice_contexts (&state, NULL));
+    g_assert_false (state.active);
+    g_assert_cmpuint (state.releases, ==, 0);
+    g_assert_true (event (&state, "NW DEACT 2,4,0"));
+    g_assert_cmpuint (state.releases, ==, 0);
+    g_assert_true (event (&state, "NW DEACT 2,3,0"));
+    g_assert_cmpuint (state.releases, ==, 1);
+}
+
+static void
+test_registration (void)
+{
+    g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_HOME, FALSE));
+    g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_HOME_CSFB_NOT_PREFERRED, TRUE));
+    g_assert_false (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING, FALSE));
+    g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING, TRUE));
+    g_assert_false (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING_CSFB_NOT_PREFERRED, FALSE));
+    g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING_CSFB_NOT_PREFERRED, TRUE));
+    g_assert_false (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING_SMS_ONLY, TRUE));
+    g_assert_false (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_HOME_SMS_ONLY, TRUE));
+    g_assert_false (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_SEARCHING, TRUE));
+}
+
+static void
+test_apn (void)
+{
+    g_assert_true (mm_mtk_soc_apn_matches ("ims", "IMS"));
+    g_assert_true (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs"));
+    g_assert_true (mm_mtk_soc_apn_matches ("ims", "IMS.MNC123.MCC999.GPRS"));
+    g_assert_true (mm_mtk_soc_apn_matches ("ip.test", "ip.test.mnc000.mcc001.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", NULL));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims2"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ip.mnc001.mcc001.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc01.mcc001.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc000.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc00X.gprs"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs.extra"));
+    g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs\n"));
+}
+
+static void
+test_platform (void)
+{
+    const gchar *soc[] = { "mt6763-md1", NULL };
+    const gchar *other[] = { "mtk_t7xx", "unknown", NULL };
+
+    g_assert_true (mm_mt6293_matches (soc));
+    g_assert_false (mm_mt6293_matches (other));
+    g_assert_false (mm_mt6293_matches (NULL));
+    g_assert_true (mm_mtk_gen93_ccmni_matches (0, 0));
+    g_assert_true (mm_mtk_gen93_ccmni_matches (65520, 20));
+    g_assert_false (mm_mtk_gen93_ccmni_matches (65521, 21));
+    g_assert_false (mm_mtk_gen93_ccmni_matches (65600, 0));
+    g_assert_false (mm_mtk_gen93_ccmni_matches (101, 2));
+    g_assert_false (mm_mtk_gen93_ccmni_matches (G_MAXUINT, G_MAXUINT));
+}
+
+int
+main (int argc, char **argv)
+{
+    g_test_init (&argc, &argv, NULL);
+    g_test_add_func ("/mtk-soc/platform", test_platform);
+    g_test_add_func ("/mtk-soc/network/registration", test_registration);
+    g_test_add_func ("/mtk-soc/network/apn", test_apn);
+    g_test_add_func ("/mtk-soc/voice/modify", test_modify);
+    g_test_add_func ("/mtk-soc/voice/activation", test_activation);
+    g_test_add_func ("/mtk-soc/voice/invalid", test_invalid);
+    g_test_add_func ("/mtk-soc/voice/correlate", test_correlate);
+    return g_test_run ();
+}

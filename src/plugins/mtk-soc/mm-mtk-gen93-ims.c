@@ -27,6 +27,7 @@
 #include "mm-mtk-gen93.h"
 #include "mm-modem-mtk-soc.h"
 #include "mm-mtk-gen93-ims.h"
+#include "mm-mtk-soc-voice.h"
 #include "mm-base-modem-at.h"
 #include "mm-broadband-bearer.h"
 #include "mm-iface-modem.h"
@@ -36,6 +37,8 @@
 
 #define IMS_DEVICE MM_MT6293_IMS_DEVICE
 #define IMS_ENV MM_MT6293_IMS_DIR "/imsd.env"
+#define IMS_VOICE MM_MT6293_IMS_DIR "/voice"
+#define IMS_WATCH "mt6293-ims-voice"
 #define IMS_AT_BEARER "/run/imsd/at-bearer"
 #define IMS_AT_CID "mt6293-ims-cid"
 #define IMS_OWNER "mt6293-ims-owner"
@@ -91,6 +94,7 @@ typedef struct {
     GError *failure;
     guint polls;
     guint cid;
+    guint ebi;
     guint transaction;
     gboolean rejected;
     gboolean notified;
@@ -209,7 +213,7 @@ static gboolean
 ims_context (ImsOperation *op, const gchar *str)
 {
     g_autoptr(GRegex) pattern = g_regex_new (
-        "\\A\\+CGCONTRDP: *([0-9]+),[0-9]+,\"([^\"]+)\","
+        "\\A\\+CGCONTRDP: *([0-9]+),([0-9]+),\"([^\"]+)\","
         "\"\",\"\",\"[0-9A-Fa-f:.]*\",\"[0-9A-Fa-f:.]*\","
         "\"([0-9A-Fa-f:.]*)\"(?:,\"([0-9A-Fa-f:.]*)\")?(?:,[0-9,\"]*)?\\z", 0, 0, NULL);
     g_autoptr(GMatchInfo) info = NULL;
@@ -220,13 +224,14 @@ ims_context (ImsOperation *op, const gchar *str)
     g_autofree gchar *b = NULL;
 
     if (!str || !g_regex_match (pattern, str, 0, &info) ||
-        !mm_get_uint_from_match_info (info, 1, &op->cid) || !op->cid || op->cid > MM_MT6293_MAX_CID)
+        !mm_get_uint_from_match_info (info, 1, &op->cid) || !op->cid || op->cid > MM_MT6293_MAX_CID ||
+        !mm_get_uint_from_match_info (info, 2, &op->ebi))
         return FALSE;
-    apn = g_match_info_fetch (info, 2);
+    apn = g_match_info_fetch (info, 3);
     if (!mm_mtk_soc_apn_matches ("ims", apn))
         return FALSE;
-    first = g_match_info_fetch (info, 3);
-    second = g_match_info_fetch (info, 4);
+    first = g_match_info_fetch (info, 4);
+    second = g_match_info_fetch (info, 5);
     a = ims_address (first);
     b = ims_address (second);
     if (!a && !b)
@@ -327,9 +332,173 @@ ims_operation_free (ImsOperation *op)
     g_free (op);
 }
 
+/* A watcher lives only while the IMS bearer owns its context. One AT
+ * command can be outstanding. A packet-domain event during a read makes
+ * the response stale, even if the modem recycles the same context ID. */
+typedef struct {
+    MMBaseModem    *modem;
+    MMPortSerialAt *port;
+    GRegex         *event;
+    MMMtkSocVoice   voice;
+    guint           timer;
+    gboolean        busy;
+    gboolean        pending;
+    gboolean        qos;
+    gboolean        stopped;
+} ImsVoiceMonitor;
+
+static void
+voice_publish (ImsVoiceMonitor *watch)
+{
+    g_autofree gchar *status = mm_mtk_soc_voice_status (&watch->voice);
+
+    /* Optional diagnostics must never prevent registration or leave a
+     * previous positive result behind on a failed update. */
+    if (!g_file_set_contents_full (IMS_VOICE, status, -1,
+                                   G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
+        g_unlink (IMS_VOICE);
+}
+
+static gboolean voice_check (gpointer data);
+
+static void
+voice_schedule (ImsVoiceMonitor *watch, guint delay_ms)
+{
+    if (watch->timer)
+        g_source_remove (watch->timer);
+    watch->timer = g_timeout_add_full (G_PRIORITY_DEFAULT, delay_ms, voice_check, watch, NULL);
+}
+
+static void
+voice_event (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
+{
+    ImsVoiceMonitor *watch = data;
+
+    if (!mm_mtk_soc_voice_event (&watch->voice, info))
+        return;
+    voice_publish (watch);
+    if (watch->busy)
+        watch->pending = TRUE;
+    else
+        voice_schedule (watch, 200);
+}
+
+static MMMtkSocQueryResult
+voice_error_kind (const GError *error)
+{
+    if (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_NOT_SUPPORTED) ||
+        g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED))
+        return MM_MTK_SOC_QUERY_UNSUPPORTED;
+    if (g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT) ||
+        g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT))
+        return MM_MTK_SOC_QUERY_TIMEOUT;
+    /* A bare ERROR can also mean the modem has no matching context. */
+    return MM_MTK_SOC_QUERY_ERROR;
+}
+
+static void
+voice_ready (MMBaseModem *modem, GAsyncResult *res, ImsVoiceMonitor *watch)
+{
+    g_autoptr(GError) error = NULL;
+    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+
+    watch->busy = FALSE;
+    if (watch->stopped) {
+        g_free (watch);
+        return;
+    }
+    if (!mm_mtk_gen93_ims_active (modem)) {
+        watch->voice.active = FALSE;
+        voice_publish (watch);
+        return;
+    }
+    if (watch->pending) {
+        voice_schedule (watch, 200);
+        return;
+    }
+    if (watch->qos) {
+        mm_mtk_soc_voice_qos (&watch->voice, str);
+        if (error)
+            watch->voice.qos_result = voice_error_kind (error);
+    } else {
+        gboolean dedicated = mm_mtk_soc_voice_contexts (&watch->voice, str);
+
+        if (error)
+            watch->voice.context_result = voice_error_kind (error);
+        /* Read QoS once at baseline, even with no secondary context.
+         * This distinguishes unsupported queries before the first call. */
+        if (dedicated || watch->voice.checks == 1) {
+            watch->qos = TRUE;
+            watch->busy = TRUE;
+            mm_base_modem_at_command (modem, "+CGEQOSRDP", 3, FALSE,
+                                      (GAsyncReadyCallback) voice_ready, watch);
+            return;
+        }
+    }
+    voice_publish (watch);
+    /* Gen93 reports changes via NW MODIFY but some configurations may
+     * suppress URCs. Read back periodically, backing off on AT errors. */
+    if (error || (!watch->voice.dedicated && watch->voice.context_result != MM_MTK_SOC_QUERY_OK))
+        voice_schedule (watch, 30000);
+    else
+        voice_schedule (watch, watch->voice.dedicated ? 2000 : 5000);
+}
+
+static gboolean
+voice_check (gpointer data)
+{
+    ImsVoiceMonitor *watch = data;
+
+    watch->timer = 0;
+    if (!mm_mtk_gen93_ims_active (watch->modem)) {
+        watch->voice.active = FALSE;
+        voice_publish (watch);
+        return G_SOURCE_REMOVE;
+    }
+    watch->busy = TRUE;
+    watch->pending = FALSE;
+    watch->qos = FALSE;
+    mm_base_modem_at_command (watch->modem, "+CGSCONTRDP", 3, FALSE,
+                              (GAsyncReadyCallback) voice_ready, watch);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+voice_stop (ImsVoiceMonitor *watch)
+{
+    watch->stopped = TRUE;
+    if (watch->timer)
+        g_source_remove (watch->timer);
+    mm_port_serial_at_add_unsolicited_msg_handler (watch->port, watch->event, NULL, NULL, NULL);
+    mm_port_serial_at_enable_unsolicited_msg_handler (watch->port, watch->event, FALSE);
+    g_regex_unref (watch->event);
+    g_object_unref (watch->port);
+    g_unlink (IMS_VOICE);
+    /* A pending command owns the last reference until its callback runs. */
+    if (!watch->busy)
+        g_free (watch);
+}
+
+static void
+voice_start (ImsOperation *op)
+{
+    ImsVoiceMonitor *watch = g_new0 (ImsVoiceMonitor, 1);
+
+    watch->modem = op->modem;
+    watch->port = g_object_ref (op->primary);
+    watch->event = mm_mtk_soc_voice_event_regex ();
+    watch->voice.primary = op->cid;
+    watch->voice.primary_ebi = op->ebi;
+    g_object_set_data_full (G_OBJECT (op->modem), IMS_WATCH, watch, (GDestroyNotify) voice_stop);
+    mm_port_serial_at_add_unsolicited_msg_handler (watch->port, watch->event, voice_event, watch, NULL);
+    voice_publish (watch);
+    voice_schedule (watch, 1000);
+}
+
 static void
 ims_release (MMBaseModem *modem)
 {
+    g_object_set_data (G_OBJECT (modem), IMS_WATCH, NULL);
     g_unlink (IMS_ENV);
     g_object_set_data (G_OBJECT (modem), IMS_OWNER, NULL);
     g_object_unref (modem);
@@ -388,6 +557,7 @@ ims_publish (GTask *task, const gchar *str)
     ims_unwatch (op);
     g_object_set_data (bearer, IMS_AT_CID, GUINT_TO_POINTER (op->explicit_at ? op->cid : 0));
     g_object_set_data_full (bearer, IMS_SESSION, g_object_ref (op->modem), (GDestroyNotify) ims_release);
+    voice_start (op);
     g_signal_handlers_disconnect_by_func (bearer, ims_status_changed, NULL);
     g_signal_connect (bearer, "notify::" MM_BASE_BEARER_STATUS, G_CALLBACK (ims_status_changed), NULL);
     g_task_return_pointer (task, result, (GDestroyNotify) mm_bearer_connect_result_unref);
@@ -852,6 +1022,7 @@ mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task)
         g_object_unref (task);
         return;
     }
+    g_object_set_data (G_OBJECT (modem), IMS_WATCH, NULL);
     g_unlink (IMS_ENV);
     op = g_new0 (ImsOperation, 1);
     op->modem = g_object_ref (modem);

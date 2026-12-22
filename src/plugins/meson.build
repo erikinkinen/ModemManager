@@ -790,6 +790,7 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-modem-mtk-soc.c',
     'mtk-soc/mm-mtk-soc-network.c',
     'mtk-soc/mm-mtk-gen93-ims.c',
+    'mtk-soc/mm-mtk-soc-voice.c',
     'mtk-soc/mm-mtk-soc-card.c',
     'mtk-soc/mm-call-mtk-soc.c',
   )
@@ -799,7 +800,8 @@ if plugins_options['mtk-soc']
     'module': {'sources': sources, 'include_directories': plugins_incs + [mtk_soc_inc], 'c_args': '-DMM_MODULE_NAME="mtk-soc"'},
     'test': {
       'sources': files(
-        'mtk-soc/tests/test-network.c',
+        'mtk-soc/tests/test-voice.c',
+        'mtk-soc/mm-mtk-soc-voice.c',
         'mtk-soc/mm-mtk-soc-network.c',
       ),
       'include_directories': mtk_soc_inc,
