@@ -418,9 +418,26 @@ mm_call_at_new (MMBaseModem     *modem,
                 gboolean         supports_dialing_to_ringing,
                 gboolean         supports_ringing_to_active)
 {
+    return mm_call_at_new_for_type (MM_TYPE_CALL_AT, modem, bind_to, direction, number,
+                                    dtmf_tone_duration, skip_incoming_timeout,
+                                    supports_dialing_to_ringing, supports_ringing_to_active);
+}
+
+MMBaseCall *
+mm_call_at_new_for_type (GType            type,
+                         MMBaseModem     *modem,
+                         GObject         *bind_to,
+                         MMCallDirection  direction,
+                         const gchar     *number,
+                         const guint      dtmf_tone_duration,
+                         gboolean         skip_incoming_timeout,
+                         gboolean         supports_dialing_to_ringing,
+                         gboolean         supports_ringing_to_active)
+{
     MMBaseCall *call;
 
-    call = MM_BASE_CALL (g_object_new (MM_TYPE_CALL_AT,
+    g_return_val_if_fail (g_type_is_a (type, MM_TYPE_CALL_AT), NULL);
+    call = MM_BASE_CALL (g_object_new (type,
                                        MM_BASE_CALL_IFACE_MODEM_VOICE,           modem,
                                        MM_BIND_TO,                               bind_to,
                                        MM_CALL_DIRECTION,                        direction,

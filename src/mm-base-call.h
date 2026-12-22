@@ -56,6 +56,9 @@ struct _MMBaseCall {
 struct _MMBaseCallClass {
     MmGdbusCallSkeletonClass parent;
 
+    /* The modem reports ringing via unsolicited indications only. */
+    gboolean unlisted_ringing;
+
     /* Start the call */
     void     (* start)        (MMBaseCall *self,
                                GCancellable *cancellable,

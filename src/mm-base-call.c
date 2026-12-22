@@ -119,6 +119,10 @@ mm_base_call_incoming_refresh (MMBaseCall *self)
 {
     if (self->priv->skip_incoming_timeout)
         return;
+    if (MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing &&
+        mm_base_call_get_state (self) != MM_CALL_STATE_RINGING_IN &&
+        mm_base_call_get_state (self) != MM_CALL_STATE_WAITING)
+        return;
 
     if (self->priv->incoming_timeout)
         g_source_remove (self->priv->incoming_timeout);
@@ -312,7 +316,10 @@ handle_accept_ready (MMBaseCall *self,
     GError *error = NULL;
 
     if (!MM_BASE_CALL_GET_CLASS (self)->accept_finish (self, res, &error)) {
-        mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_ERROR);
+        /* A failed command does not mean that an offered call ended.
+         * Keep listening for rings or a network release on such ports. */
+        if (!MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing)
+            mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_ERROR);
         mm_dbus_method_invocation_take_error (ctx->invocation, error);
         handle_accept_context_free (ctx);
         return;
@@ -664,12 +671,12 @@ handle_hangup_ready (MMBaseCall *self,
 {
     GError *error = NULL;
 
-    /* we set it as terminated even if we got an error reported */
-    mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
-
-    if (!MM_BASE_CALL_GET_CLASS (self)->hangup_finish (self, res, &error))
+    if (!MM_BASE_CALL_GET_CLASS (self)->hangup_finish (self, res, &error)) {
+        if (!MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing)
+            mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
         mm_dbus_method_invocation_take_error (ctx->invocation, error);
-    else {
+    } else {
+        mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
         /* note: timeouts are already removed when setting state as TERMINATED */
         mm_gdbus_call_complete_hangup (MM_GDBUS_CALL (ctx->self), ctx->invocation);
     }
@@ -1286,6 +1293,10 @@ mm_base_call_change_state (MMBaseCall        *self,
                 mm_call_state_get_string (old_state),
                 mm_call_state_get_string (new_state),
                 mm_call_state_reason_get_string (reason));
+
+    if (new_state == MM_CALL_STATE_ACTIVE && self->priv->incoming_timeout &&
+        MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing)
+        g_clear_handle_id (&self->priv->incoming_timeout, g_source_remove);
 
     /* Setup/cleanup unsolicited events  based on state transitions to/from ACTIVE */
     if (new_state == MM_CALL_STATE_TERMINATED) {

@@ -26,14 +26,17 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-log-object.h"
+#include "mm-call-mtk-soc.h"
 #include "mm-modem-helpers.h"
 
 typedef MMBroadbandModemClass MMModemMtkSocClass;
+static void voice_iface_init (MMIfaceModemVoiceInterface *iface);
 static void modem_iface_init (MMIfaceModemInterface *iface);
 static void modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface);
 
 G_DEFINE_TYPE_WITH_CODE (MMModemMtkSoc, mm_modem_mtk_soc, MM_TYPE_BROADBAND_MODEM,
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, modem_iface_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, voice_iface_init)
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, modem_3gpp_iface_init))
 
 static void
@@ -219,6 +222,12 @@ modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
 {
     iface->set_packet_service_state = packet_state;
     iface->set_packet_service_state_finish = packet_state_finish;
+}
+
+static void
+voice_iface_init (MMIfaceModemVoiceInterface *iface)
+{
+    iface->create_call = mm_call_mtk_soc_new;
 }
 
 static void

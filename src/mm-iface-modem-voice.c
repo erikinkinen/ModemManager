@@ -432,6 +432,13 @@ report_all_calls_foreach (MMBaseCall                   *call,
         }
     }
 
+    /* Some ports only assign a call index after ATA. In that case the
+     * unsolicited RING/CLIP timer owns the pending call. An empty poll
+     * must neither remove it nor renew the timer. */
+    if (state == MM_CALL_STATE_RINGING_IN && !mm_base_call_get_index (call) &&
+        MM_BASE_CALL_GET_CLASS (call)->unlisted_ringing)
+        return;
+
     /* not found in list! this call is now terminated */
     mm_obj_dbg (ctx->self, "call '%s' with direction %s, state %s, number '%s', index %u"
                 " not found in list, terminating",

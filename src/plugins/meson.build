@@ -789,6 +789,7 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-mtk-gen93-bearer.c',
     'mtk-soc/mm-modem-mtk-soc.c',
     'mtk-soc/mm-mtk-soc-network.c',
+    'mtk-soc/mm-call-mtk-soc.c',
   )
 
   plugins += {'plugin-mtk-soc': {

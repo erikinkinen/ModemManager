@@ -58,4 +58,14 @@ MMBaseCall *mm_call_at_new (MMBaseModem     *modem,
                             gboolean         supports_dialing_to_ringing,
                             gboolean         supports_ringing_to_active);
 
+MMBaseCall *mm_call_at_new_for_type (GType            type,
+                                     MMBaseModem     *modem,
+                                     GObject         *bind_to,
+                                     MMCallDirection  direction,
+                                     const gchar     *number,
+                                     const guint      dtmf_tone_duration,
+                                     gboolean         skip_incoming_timeout,
+                                     gboolean         supports_dialing_to_ringing,
+                                     gboolean         supports_ringing_to_active);
+
 #endif /* MM_CALL_AT_H */
