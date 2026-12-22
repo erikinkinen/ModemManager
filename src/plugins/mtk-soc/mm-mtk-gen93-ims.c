@@ -18,8 +18,10 @@
 
 #include <config.h>
 #include <arpa/inet.h>
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "mm-mt6293.h"
 #include "mm-mtk-gen93.h"
@@ -36,6 +38,7 @@
 #define IMS_ENV MM_MT6293_IMS_DIR "/imsd.env"
 #define IMS_OWNER "mt6293-ims-owner"
 #define IMS_SESSION "mt6293-ims-session"
+#define IMS_CONTROL "/run/imsd-volla/activate"
 
 typedef enum {
     CHECK_REPORTING,
@@ -49,6 +52,11 @@ typedef enum {
     READ_CONTEXT,
     RECHECK_VOPS,
     READ_ADDRESS,
+    REQUEST_DOMAIN,
+    REQUEST_VOPS,
+    REQUEST_CALLS,
+    REQUEST_ACTIVE,
+    REQUEST_CONTEXT,
     DISABLE,
     UNSUBSCRIBE,
     RESTORE,
@@ -68,6 +76,10 @@ typedef struct {
     guint cid;
     guint transaction;
     gboolean rejected;
+    gboolean notified;
+    gboolean requested;
+    GSocket *control;
+    gint64 deadline;
     gboolean disconnect;
     gchar *proxies;
     gchar *mapped_address;
@@ -192,6 +204,8 @@ ims_event (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
     /* A notify is a request, never proof the context exists. */
     if (!g_ascii_strcasecmp (kind, "reject"))
         op->rejected = TRUE;
+    else if (!g_ascii_strcasecmp (kind, "notify"))
+        op->notified = TRUE;
 }
 
 static void
@@ -241,6 +255,7 @@ ims_link_matches (guint transaction)
 static void
 ims_operation_free (ImsOperation *op)
 {
+    g_clear_object (&op->control);
     g_clear_object (&op->primary);
     g_clear_object (&op->modem);
     g_clear_pointer (&op->event, g_regex_unref);
@@ -313,6 +328,76 @@ ims_publish (GTask *task, const gchar *str)
 
 static void ims_dispatch (GTask *task);
 
+/* Only the supervisor that created this bearer can request a Gen93
+ * activation. Keep all raw hardware access outside ModemManager. */
+static gboolean
+ims_control_send (GTask *task)
+{
+    ImsOperation *op = g_task_get_task_data (task);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new (IMS_CONTROL);
+    g_autoptr(GCredentials) credentials = NULL;
+    const gchar *path;
+
+    path = mm_base_bearer_get_path (MM_BASE_BEARER (g_task_get_source_object (task)));
+    if (!path || !*path || strlen (path) > 128)
+        return FALSE;
+    op->control = g_socket_new (G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_SEQPACKET,
+                                G_SOCKET_PROTOCOL_DEFAULT, NULL);
+    if (!op->control)
+        return FALSE;
+    g_socket_set_blocking (op->control, FALSE);
+    if (!g_socket_connect (op->control, address, NULL, NULL))
+        return FALSE;
+    credentials = g_socket_get_credentials (op->control, NULL);
+    if (!credentials || g_credentials_get_unix_user (credentials, NULL) != geteuid ())
+        return FALSE;
+    op->deadline = g_get_monotonic_time () + 30 * G_TIME_SPAN_SECOND;
+    return g_socket_send (op->control, path, strlen (path), NULL, NULL) == (gssize) strlen (path);
+}
+
+static gboolean
+ims_control_poll (gpointer data)
+{
+    GTask *task = G_TASK (data);
+    ImsOperation *op = g_task_get_task_data (task);
+    g_autoptr(GError) error = NULL;
+    gchar reply[2];
+    gssize len;
+
+    if (op->rejected || !ims_network_allowed (op->modem, op->allow_roaming) ||
+        g_cancellable_is_cancelled (g_task_get_cancellable (task)))
+        op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                           "Interrupted IMS activation");
+    else if (g_get_monotonic_time () >= op->deadline)
+        op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
+                                           "IMS supervisor timed out");
+    else {
+        len = g_socket_receive (op->control, reply, sizeof (reply), NULL, &error);
+        if (len < 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+            return G_SOURCE_CONTINUE;
+        /* Even a returned context needs the normal AT address, proxy
+         * and kernel interface checks. Never infer registration here. */
+        if (len == 1 && (reply[0] == 'C' || reply[0] == 'D'))
+            op->step = READ_CONTEXT;
+        else if (len == 1 && reply[0] == 'R')
+            op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                               "Modem rejected the IMS context");
+        else
+            op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                               "No usable IMS activation response");
+    }
+    g_clear_object (&op->control);
+    ims_dispatch (task);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+ims_control_allowed (ImsOperation *op)
+{
+    return !op->rejected && !op->notified && op->transaction == G_MAXUINT &&
+           !op->requested && ims_network_allowed (op->modem, op->allow_roaming);
+}
+
 static gboolean
 ims_poll (gpointer data)
 {
@@ -347,28 +432,53 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
             op->step = CHECK_DOMAIN;
             break;
         case CHECK_DOMAIN:
+        case REQUEST_DOMAIN:
             /* TS 27.007 +CEVDP settings 2 and 3 allow both domains.
              * Leave the user's preference and CS fallback untouched. */
             if (!str || !g_regex_match_simple ("\\A\\+CEVDP: *[23]\\z", str, 0, 0))
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                    "MT6293 requires IMS and CS voice to be allowed");
-            op->step = CHECK_VOPS;
+            op->step = op->step == CHECK_DOMAIN ? CHECK_VOPS : REQUEST_VOPS;
             break;
         case CHECK_VOPS:
         case RECHECK_VOPS:
+        case REQUEST_VOPS:
             /* The second field reports the network indication. The first
              * only controls unsolicited reporting. Neither proves IMS
              * registration. Recheck after the asynchronous PDN wait. */
             if (!str || !g_regex_match_simple ("\\A\\+CIREP: *[01], *1\\z", str, 0, 0))
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                    "No positive LTE IMS voice indication");
-            op->step = op->step == CHECK_VOPS ? CHECK_CALLS : READ_ADDRESS;
+            if (op->step == RECHECK_VOPS)
+                op->step = READ_ADDRESS;
+            else
+                op->step = op->step == CHECK_VOPS ? CHECK_CALLS : REQUEST_CALLS;
             break;
         case CHECK_CALLS:
+        case REQUEST_CALLS:
             if (!str || *str)
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                    "Cannot start IMS during a call");
-            op->step = REPORT;
+            op->step = op->step == CHECK_CALLS ? REPORT : REQUEST_ACTIVE;
+            break;
+        case REQUEST_ACTIVE:
+            if (!str || (*str && !g_regex_match_simple (
+                    "\\A\\+CGACT: *[0-9]+, *0(?:\\r?\\n\\+CGACT: *[0-9]+, *0)*\\z", str, 0, 0)))
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "Active or unknown packet context");
+            op->step = REQUEST_CONTEXT;
+            break;
+        case REQUEST_CONTEXT:
+            if (!str || *str || !ims_control_allowed (op) ||
+                g_cancellable_is_cancelled (g_task_get_cancellable (task)) ||
+                !ims_control_send (task))
+                op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                   "Cannot request a dedicated IMS context");
+            else {
+                op->requested = TRUE;
+                g_timeout_add (100, ims_control_poll, task);
+                return;
+            }
             break;
         case REPORT:
             op->step = SUBSCRIBE;
@@ -381,6 +491,13 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
             break;
         case READ_CONTEXT:
             if (!str || !*str) {
+                /* Allow automatic setup first. Only the opt-in supervisor
+                 * opens the socket, and only while connecting its bearer. */
+                if (str && !op->polls && ims_control_allowed (op) &&
+                    g_file_test (IMS_CONTROL, G_FILE_TEST_EXISTS)) {
+                    op->step = REQUEST_DOMAIN;
+                    break;
+                }
                 if (++op->polls >= 4)
                     op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
                                                        "No automatic IMS context");
@@ -424,6 +541,11 @@ ims_dispatch (GTask *task)
         [ENABLE]          = "+EIMS=1",
         [READ_CONTEXT]    = "+CGCONTRDP",
         [RECHECK_VOPS]    = "+CIREP?",
+        [REQUEST_DOMAIN]  = "+CEVDP?",
+        [REQUEST_VOPS]    = "+CIREP?",
+        [REQUEST_CALLS]   = "+CLCC",
+        [REQUEST_ACTIVE]  = "+CGACT?",
+        [REQUEST_CONTEXT] = "+CGCONTRDP",
         [DISABLE]         = "+EIMS=0",
         [UNSUBSCRIBE]     = "+EIMSPDN= \"onoff\", 0",
         [RESTORE]         = "+CIREG=0"
