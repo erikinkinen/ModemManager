@@ -506,8 +506,10 @@ ims_activated (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
 static gboolean
 ims_idle_contexts (const gchar *str)
 {
+    /* The MT6293 frames every +CGACT record separately, leaving two
+     * CRLF pairs between records. Match every state, including CID 0. */
     return str && (!*str || g_regex_match_simple (
-        "\\A\\+CGACT: *[0-9]+, *0(?:\\r?\\n\\+CGACT: *[0-9]+, *0)*\\z", str, 0, 0));
+        "\\A\\+CGACT: *[0-9]+, *0(?:(?:\\r?\\n){1,2}\\+CGACT: *[0-9]+, *0)*\\z", str, 0, 0));
 }
 
 static void
