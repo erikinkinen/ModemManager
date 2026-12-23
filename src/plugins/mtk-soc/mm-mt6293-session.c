@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 
 #include "mm-mtk-gen93-fs.h"
@@ -36,6 +37,7 @@
 #define MT6293_RUN   _IOW ('M', 0xe1, gint32)
 #define CONTROL "/dev/mt6293-md1"
 #define STATE "/var/lib/ModemManager/mt6293"
+#define RUNTIME "/run/mt6293"
 
 typedef int LocalFd;
 G_DEFINE_AUTO_CLEANUP_FREE_FUNC (LocalFd, close, -1)
@@ -50,6 +52,7 @@ typedef struct {
     gint stopping;
     gint finished;
     gboolean retry;
+    gboolean follow_nm;
     guint timer;
 } Session;
 
@@ -291,6 +294,41 @@ serve (Session *session, int control, MMMtkGen93Fs *fs)
     return power.result == -ERFKILL || (!power.result && mm_mtk_gen93_fs_ready (fs));
 }
 
+/* Before the AT port exists there is no modem object to disable. A newly
+ * registered rfkill switch may still reflect its kernel default. On systems
+ * using NetworkManager for airplane mode, wait for the saved WWAN policy.
+ * RadioFlags can omit WWAN until the modem has published its ports.
+ * The controller checks the actual rfkill switch at CHECK and RUN. */
+static gboolean
+wwan_allowed (Session *session)
+{
+    g_autoptr(GDBusConnection) bus = NULL;
+    g_autoptr(GVariant) result = NULL;
+    g_autoptr(GVariant) props = NULL;
+    gboolean enabled, wwan;
+
+    if (!session->follow_nm)
+        return TRUE;
+
+    bus = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, NULL);
+    if (!bus)
+        return FALSE;
+    result = g_dbus_connection_call_sync (bus,
+                                          "org.freedesktop.NetworkManager",
+                                          "/org/freedesktop/NetworkManager",
+                                          "org.freedesktop.DBus.Properties",
+                                          "GetAll",
+                                          g_variant_new ("(s)", "org.freedesktop.NetworkManager"),
+                                          G_VARIANT_TYPE ("(a{sv})"),
+                                          G_DBUS_CALL_FLAGS_NO_AUTO_START,
+                                          1000, NULL, NULL);
+    if (!result)
+        return FALSE;
+    props = g_variant_get_child_value (result, 0);
+    return g_variant_lookup (props, "NetworkingEnabled", "b", &enabled) && enabled &&
+           g_variant_lookup (props, "WwanEnabled", "b", &wwan) && wwan;
+}
+
 static gboolean
 start (Session *session)
 {
@@ -298,25 +336,29 @@ start (Session *session)
     g_auto(LocalFd) lock = -1;
     g_autoptr(GPtrArray) mounts = g_ptr_array_new_with_free_func (volume_clear);
     MMMtkGen93Fs *fs;
-    gchar base[] = "/run/mt6293.XXXXXX";
+    gchar base[] = RUNTIME "/session.XXXXXX";
     gboolean retry = FALSE;
 
     if (control < 0)
         return errno == ENOENT || errno == ENODEV;
     if (ioctl (control, MT6293_CHECK))
         return errno == ERFKILL || errno == EHOSTDOWN;
+    if (!wwan_allowed (session))
+        return TRUE;
     if (!firmware_matches (28, "tee1") || !firmware_matches (29, "tee2"))
         return FALSE;
     /* Only this worker and its synchronous power thread see these mounts. */
     if (unshare (CLONE_NEWNS) || mount (NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) ||
-        g_mkdir_with_parents ("/var/lib/ModemManager", 0755) || !private_dir (STATE))
+        g_mkdir_with_parents ("/var/lib/ModemManager", 0755) ||
+        !private_dir (STATE) || !private_dir (RUNTIME))
         return FALSE;
     lock = open (STATE "/lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0 || flock (lock, LOCK_EX | LOCK_NB) || !g_mkdtemp (base))
         return FALSE;
     fs = volumes_open (mounts, base);
     if (fs) {
-        retry = serve (session, control, fs);
+        /* Preparing the mounts may have raced a change in airplane mode. */
+        retry = !wwan_allowed (session) || serve (session, control, fs);
         mm_mtk_gen93_fs_free (fs);
     }
     while (mounts->len)
@@ -380,12 +422,15 @@ session_free (gpointer data)
 void
 mm_mt6293_session_attach (GObject *plugin)
 {
+    const gchar *mode = g_getenv ("MM_MT6293_ENABLE");
     Session *session;
+    gboolean follow_nm;
 
-    /* Opt in explicitly while validating the protected startup interface. */
-    if (g_strcmp0 (g_getenv ("MM_MT6293_ENABLE"), "1"))
+    follow_nm = !g_strcmp0 (mode, "networkmanager");
+    if (!follow_nm && g_strcmp0 (mode, "1"))
         return;
     session = g_new0 (Session, 1);
+    session->follow_nm = follow_nm;
     g_mutex_init (&session->lock);
     session->peer = -1;
     session->timer = g_timeout_add_seconds (2, check_controller, session);
