@@ -447,6 +447,7 @@ mm_call_mtk_soc_class_init (MMCallMtkSocClass *klass)
     MMBaseCallOps *base = &MM_BASE_CALL_CLASS (klass)->ops;
 
     base->unlisted_ringing = TRUE;
+    base->defer_dial_polling = TRUE;
     base->start = start_call;
     base->accept = accept_call;
     base->hangup = hangup_call;

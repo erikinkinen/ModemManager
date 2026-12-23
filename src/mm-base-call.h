@@ -56,6 +56,8 @@ struct _MMBaseCall {
 typedef struct {
     /* The modem reports ringing via unsolicited indications only. */
     gboolean unlisted_ringing;
+    /* Start reconciles its own call list before returning. */
+    gboolean defer_dial_polling;
 
     /* Start the call */
     void     (* start)        (MMBaseCall *self,
@@ -124,6 +126,7 @@ const MMBaseCallOps *mm_base_call_get_ops    (MMBaseCall          *self);
 void                 mm_base_call_set_ip_ops (MMBaseCall          *self,
                                               const MMBaseCallOps *ops);
 gboolean             mm_base_call_is_ip      (MMBaseCall          *self);
+gboolean             mm_base_call_defer_poll (MMBaseCall          *self);
 
 void             mm_base_call_export         (MMBaseCall *self);
 void             mm_base_call_unexport       (MMBaseCall *self);

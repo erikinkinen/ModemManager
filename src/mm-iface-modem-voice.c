@@ -2581,19 +2581,27 @@ load_call_list_ready (MMIfaceModemVoice *self,
                                                  self);
 }
 
+typedef struct {
+    guint    establishing;
+    gboolean deferred;
+} CallListPollCheck;
+
 static void
 call_list_foreach_count_establishing (MMBaseCall *call,
                                       gpointer    user_data)
 {
-    guint *n_calls_establishing = (guint *)user_data;
+    CallListPollCheck *check = user_data;
 
     switch (mm_base_call_get_state (call)) {
     case MM_CALL_STATE_DIALING:
+        if (mm_base_call_defer_poll (call))
+            check->deferred = TRUE;
+        /* fall through */
     case MM_CALL_STATE_RINGING_OUT:
     case MM_CALL_STATE_RINGING_IN:
     case MM_CALL_STATE_HELD:
     case MM_CALL_STATE_WAITING:
-        *n_calls_establishing = *n_calls_establishing + 1;
+        check->establishing++;
         break;
     case MM_CALL_STATE_ACTIVE:
     case MM_CALL_STATE_TERMINATED:
@@ -2608,10 +2616,9 @@ call_list_poll (MMIfaceModemVoice *self)
 {
     CallListPollingContext *ctx;
     MMCallList             *list = NULL;
-    guint                   n_calls_establishing = 0;
+    CallListPollCheck       check = { 0 };
 
     ctx = get_call_list_polling_context (self);
-    ctx->polling_id = 0;
 
     g_object_get (MM_BASE_MODEM (self),
                   MM_IFACE_MODEM_VOICE_CALL_LIST, &list,
@@ -2619,14 +2626,24 @@ call_list_poll (MMIfaceModemVoice *self)
 
     if (!list) {
         mm_obj_warn (self, "Cannot poll call list: missing internal call list");
+        ctx->polling_id = 0;
         goto out;
     }
 
-    mm_call_list_foreach_modem (list, (MMCallListForeachFunc) call_list_foreach_count_establishing, &n_calls_establishing);
+    mm_call_list_foreach_modem (list, call_list_foreach_count_establishing, &check);
+
+    /* On a shared port a poll queued behind a long dial can run before
+     * the dial's own recovery query, terminating an unindexed call.
+     * Keep the timer armed and let the next tick recheck the state. */
+    if (check.deferred) {
+        g_object_unref (list);
+        return G_SOURCE_CONTINUE;
+    }
+    ctx->polling_id = 0;
 
     /* If there is at least ONE call being established, we need the call list */
-    if (n_calls_establishing > 0) {
-        mm_obj_dbg (self, "%u calls being established: call list polling required", n_calls_establishing);
+    if (check.establishing > 0) {
+        mm_obj_dbg (self, "%u calls being established: call list polling required", check.establishing);
         ctx->polling_ongoing = TRUE;
         g_assert (MM_IFACE_MODEM_VOICE_GET_IFACE (self)->load_call_list);
         MM_IFACE_MODEM_VOICE_GET_IFACE (self)->load_call_list (self,

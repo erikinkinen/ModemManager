@@ -116,6 +116,12 @@ mm_base_call_is_ip (MMBaseCall *self)
     return self->priv->ip_ops != NULL;
 }
 
+gboolean
+mm_base_call_defer_poll (MMBaseCall *self)
+{
+    return self->priv->start_cancellable && mm_base_call_get_ops (self)->defer_dial_polling;
+}
+
 /*****************************************************************************/
 /* Incoming calls are reported via RING URCs. If the caller stops the call
  * attempt before it has been answered, the only thing we would see is that the
