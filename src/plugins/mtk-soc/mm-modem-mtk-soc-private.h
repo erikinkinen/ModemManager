@@ -21,6 +21,7 @@
 typedef struct {
     MMBroadbandModem parent;
     gboolean sim_initialized;
+    gchar *initial_apn;
 } MMModemMtkSoc;
 
 #endif

@@ -21,6 +21,7 @@
 
 GType mm_modem_mtk_soc_get_type (void);
 
+gboolean mm_mtk_soc_apn_valid            (const gchar                *apn);
 gboolean mm_mtk_soc_registration_allowed (MMModem3gppRegistrationState state,
                                          gboolean                    allow_roaming);
 gboolean mm_mtk_soc_apn_matches          (const gchar                *requested,

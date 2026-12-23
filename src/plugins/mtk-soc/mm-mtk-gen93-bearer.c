@@ -53,6 +53,7 @@ typedef struct {
     gchar *dns2;
     gchar *apn;
     gboolean allow_roaming;
+    gboolean initial;
     gchar *ip;
     guint step;
     guint aid;
@@ -296,6 +297,23 @@ enum {
 };
 
 static void
+initial_apn_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    MMModemMtkSoc *self = (MMModemMtkSoc *) modem;
+    Activation *act = g_task_get_task_data (task);
+    GError *error = NULL;
+
+    if (!mm_base_modem_at_command_finish (modem, res, &error))
+        g_task_return_error (task, error);
+    else {
+        g_free (self->initial_apn);
+        self->initial_apn = g_steal_pointer (&act->apn);
+        g_task_return_boolean (task, TRUE);
+    }
+    g_object_unref (task);
+}
+
+static void
 profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     Activation *act = g_task_get_task_data (task);
@@ -306,7 +324,8 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     if (error && !act->failure)
         act->failure = g_steal_pointer (&error);
     g_clear_error (&error);
-    if (!act->failure && (!network_allowed (modem, act) || g_cancellable_is_cancelled (g_task_get_cancellable (task))))
+    if (!act->failure && !act->initial &&
+        (!network_allowed (modem, act) || g_cancellable_is_cancelled (g_task_get_cancellable (task))))
         act->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "Profile setup interrupted");
 
     /* Always release the APN table even if the second write fails. Never
@@ -315,6 +334,11 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         if (act->failure) {
             g_task_return_error (task, g_steal_pointer (&act->failure));
             g_object_unref (task);
+            return;
+        }
+        if (act->initial) {
+            command = g_strdup_printf ("+EIAAPN=\"%s\",0", act->apn);
+            mm_base_modem_at_command (modem, command, 10, FALSE, (GAsyncReadyCallback) initial_apn_ready, task);
             return;
         }
         /* Capture the solicited activation ID before the generic +CGEV filter. */
@@ -353,6 +377,71 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     mm_base_modem_at_command (modem, command, 10, FALSE, (GAsyncReadyCallback) profile_ready, task);
 }
 
+/* The initial attach profile is selected by APN while the radio is off.
+ * Gen93 assigns context IDs at activation, so the first +CGDCONT index
+ * cannot identify this profile. Keep the acknowledged selection only for
+ * the lifetime of this modem. It never indicates successful registration. */
+static void
+load_initial_settings (MMIfaceModem3gpp *self, GAsyncReadyCallback callback, gpointer data)
+{
+    const gchar *apn = ((MMModemMtkSoc *) self)->initial_apn;
+    g_autoptr(GTask) task = g_task_new (self, NULL, callback, data);
+    MMBearerProperties *props;
+
+    if (!apn) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND,
+                                 "No initial attach profile selected");
+        return;
+    }
+    props = mm_bearer_properties_new ();
+    mm_bearer_properties_set_apn (props, apn);
+    mm_bearer_properties_set_ip_type (props, MM_BEARER_IP_FAMILY_IPV4);
+    g_task_return_pointer (task, props, g_object_unref);
+}
+
+static MMBearerProperties *
+load_initial_settings_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+set_initial_settings (MMIfaceModem3gpp *self, MMBearerProperties *props,
+                      GAsyncReadyCallback callback, gpointer data)
+{
+    const gchar *apn = mm_bearer_properties_get_apn (props);
+    MMBearerIpFamily ip = mm_bearer_properties_get_ip_type (props);
+    MMBearerAllowedAuth auth = mm_bearer_properties_get_allowed_auth (props);
+    GTask *task = g_task_new (self, NULL, callback, data);
+    Activation *act;
+
+    if (!mm_mtk_soc_apn_valid (apn) ||
+        (ip != MM_BEARER_IP_FAMILY_IPV4 && ip != MM_BEARER_IP_FAMILY_NONE && ip != MM_BEARER_IP_FAMILY_ANY) ||
+        (auth != MM_BEARER_ALLOWED_AUTH_UNKNOWN && auth != MM_BEARER_ALLOWED_AUTH_NONE) ||
+        mm_bearer_properties_get_user (props) || mm_bearer_properties_get_password (props)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "MT6293 initial attach requires an IPv4 APN without credentials");
+        g_object_unref (task);
+        return;
+    }
+    act = g_new0 (Activation, 1);
+    act->apn = g_strdup (apn);
+    act->initial = TRUE;
+    g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EAPNLOCK=1", 10, FALSE,
+                              (GAsyncReadyCallback) profile_ready, task);
+}
+
+void
+mm_mtk_gen93_setup_eps (MMIfaceModem3gppInterface *iface)
+{
+    iface->load_initial_eps_bearer = NULL;
+    iface->load_initial_eps_bearer_finish = NULL;
+    iface->load_initial_eps_bearer_settings = load_initial_settings;
+    iface->load_initial_eps_bearer_settings_finish = load_initial_settings_finish;
+    iface->set_initial_eps_bearer_settings = set_initial_settings;
+}
+
 static gboolean
 is_ims_profile (MMBearerProperties *props)
 {
@@ -380,8 +469,7 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
     act->port = mm_base_modem_get_best_data_port (MM_BASE_MODEM (modem), MM_PORT_TYPE_NET);
     act->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
-    if (!act->port || !network_allowed (MM_BASE_MODEM (modem), act) || !apn ||
-        !g_regex_match_simple ("^[a-zA-Z0-9][a-zA-Z0-9.-]{0,98}\\z", apn, 0, 0) ||
+    if (!act->port || !network_allowed (MM_BASE_MODEM (modem), act) || !mm_mtk_soc_apn_valid (apn) ||
         mm_bearer_properties_get_ip_type (props) == MM_BEARER_IP_FAMILY_IPV6 ||
         mm_bearer_properties_get_user (props) || mm_bearer_properties_get_password (props)) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,

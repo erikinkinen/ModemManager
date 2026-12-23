@@ -256,6 +256,22 @@ test_invalid_modes (void)
 }
 
 static void
+test_profile_apn (void)
+{
+    g_autofree gchar *long_apn = g_strnfill (100, 'a');
+
+    g_assert_true (mm_mtk_soc_apn_valid ("example.M2M-1"));
+    g_assert_false (mm_mtk_soc_apn_valid (NULL));
+    g_assert_false (mm_mtk_soc_apn_valid (""));
+    g_assert_false (mm_mtk_soc_apn_valid ("example\""));
+    g_assert_false (mm_mtk_soc_apn_valid ("example\r"));
+    g_assert_false (mm_mtk_soc_apn_valid ("example\n"));
+    g_assert_false (mm_mtk_soc_apn_valid (long_apn));
+    long_apn[99] = '\0';
+    g_assert_true (mm_mtk_soc_apn_valid (long_apn));
+}
+
+static void
 test_registration (void)
 {
     g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_HOME, FALSE));
@@ -310,6 +326,7 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/platform", test_platform);
     g_test_add_func ("/mtk-soc/network/modes", test_modes);
     g_test_add_func ("/mtk-soc/network/invalid-modes", test_invalid_modes);
+    g_test_add_func ("/mtk-soc/network/profile-apn", test_profile_apn);
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);

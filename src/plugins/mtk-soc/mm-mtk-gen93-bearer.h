@@ -20,5 +20,6 @@
 #include "mm-iface-modem-3gpp.h"
 
 void mm_mtk_gen93_setup_bearer (MMIfaceModemInterface *iface);
+void mm_mtk_gen93_setup_eps    (MMIfaceModem3gppInterface *iface);
 
 #endif

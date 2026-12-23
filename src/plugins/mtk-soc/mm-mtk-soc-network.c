@@ -18,6 +18,13 @@
 #include "mm-modem-mtk-soc.h"
 
 gboolean
+mm_mtk_soc_apn_valid (const gchar *apn)
+{
+    /* The APN is interpolated into a quoted Gen93 AT field. */
+    return apn && g_regex_match_simple ("\\A[a-zA-Z0-9][a-zA-Z0-9.-]{0,98}\\z", apn, 0, 0);
+}
+
+gboolean
 mm_mtk_soc_registration_allowed (MMModem3gppRegistrationState state,
                                 gboolean                    allow_roaming)
 {

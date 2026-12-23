@@ -119,7 +119,35 @@ load_power_state_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
 static void
 power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
 {
-    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=1", 30, FALSE, callback, data);
+    static const MMBaseModemAtCommand radio[] = {
+        { "+EFUN=1", 30, FALSE, mm_base_modem_response_processor_no_result },
+        { NULL }
+    };
+    static const MMBaseModemAtCommand eps[] = {
+        { "+EFUN=1", 30, FALSE, mm_base_modem_response_processor_no_result_continue },
+        { "+EDALLOW=1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
+        { "+EGTYPE=4", 30, FALSE, mm_base_modem_response_processor_no_result },
+        { NULL }
+    };
+
+    /* LTE registration needs packet service. Request it only after EFUN
+     * succeeds and the client has selected an initial attach profile. */
+    mm_base_modem_at_sequence (MM_BASE_MODEM (self),
+                               ((MMModemMtkSoc *) self)->initial_apn ? eps : radio,
+                               NULL, NULL, callback, data);
+}
+
+static gboolean
+power_up_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    GError *inner_error = NULL;
+
+    mm_base_modem_at_sequence_finish (MM_BASE_MODEM (self), res, NULL, &inner_error);
+    if (inner_error) {
+        g_propagate_error (error, inner_error);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void
@@ -277,22 +305,24 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
 }
 
 static gboolean
-packet_state_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
+request_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
 {
     return g_task_propagate_boolean (G_TASK (res), error);
-}
-
-static void
-modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
-{
-    iface->set_packet_service_state = packet_state;
-    iface->set_packet_service_state_finish = packet_state_finish;
 }
 
 static void
 voice_iface_init (MMIfaceModemVoiceInterface *iface)
 {
     iface->create_call = mm_call_mtk_soc_new;
+}
+
+static void
+modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
+{
+    iface->set_packet_service_state = packet_state;
+    iface->set_packet_service_state_finish = request_finish;
+    mm_mtk_gen93_setup_eps (iface);
+    iface->set_initial_eps_bearer_settings_finish = request_finish;
 }
 
 static void
@@ -303,7 +333,7 @@ modem_iface_init (MMIfaceModemInterface *iface)
     iface->load_power_state = load_power_state;
     iface->load_power_state_finish = load_power_state_finish;
     iface->modem_power_up = power_up;
-    iface->modem_power_up_finish = command_finish;
+    iface->modem_power_up_finish = power_up_finish;
     iface->modem_power_down = power_down;
     iface->modem_power_down_finish = command_finish;
     iface->load_supported_modes = load_supported_modes;
@@ -323,8 +353,16 @@ setup_ports (MMBroadbandModem *self)
 }
 
 static void
+finalize (GObject *object)
+{
+    g_free (((MMModemMtkSoc *) object)->initial_apn);
+    G_OBJECT_CLASS (mm_modem_mtk_soc_parent_class)->finalize (object);
+}
+
+static void
 mm_modem_mtk_soc_class_init (MMModemMtkSocClass *klass)
 {
+    G_OBJECT_CLASS (klass)->finalize = finalize;
     MM_BROADBAND_MODEM_CLASS (klass)->setup_ports = setup_ports;
 }
 
