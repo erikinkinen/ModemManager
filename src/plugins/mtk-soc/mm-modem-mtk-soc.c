@@ -29,6 +29,7 @@
 #include "mm-broadband-bearer.h"
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
+#include "mm-iface-modem-messaging.h"
 #include "mm-log-object.h"
 #include "mm-call-mtk-soc.h"
 #include "mm-modem-helpers.h"
@@ -37,10 +38,12 @@ typedef MMBroadbandModemClass MMModemMtkSocClass;
 static void voice_iface_init (MMIfaceModemVoiceInterface *iface);
 static void modem_iface_init (MMIfaceModemInterface *iface);
 static void modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface);
+static void messaging_iface_init (MMIfaceModemMessagingInterface *iface);
 
 G_DEFINE_TYPE_WITH_CODE (MMModemMtkSoc, mm_modem_mtk_soc, MM_TYPE_BROADBAND_MODEM,
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, modem_iface_init)
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, voice_iface_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, messaging_iface_init)
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, modem_3gpp_iface_init))
 
 static void
@@ -314,6 +317,75 @@ static void
 voice_iface_init (MMIfaceModemVoiceInterface *iface)
 {
     iface->create_call = mm_call_mtk_soc_new;
+}
+
+/* The MediaTek SoC modem accepts +CNMI=? before its SIM message service is ready.
+ * A premature +CMGF=0 then fails and the generic setup assumes text
+ * mode while the modem remains in PDU mode. Retry only the read-only
+ * capability query, before selecting either a storage or a format. */
+static gboolean query_sms_storages (GTask *task);
+
+static void
+sms_storages_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    const gchar *response;
+    GError *error = NULL;
+    guint retries = GPOINTER_TO_UINT (g_task_get_task_data (task));
+
+    response = mm_base_modem_at_command_finish (modem, res, &error);
+    if (error && retries &&
+        (g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_UNKNOWN) ||
+         g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_SIM_BUSY) ||
+         g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) ||
+         g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_BUSY))) {
+        g_error_free (error);
+        g_task_set_task_data (task, GUINT_TO_POINTER (retries - 1), NULL);
+        g_timeout_add (250, (GSourceFunc) query_sms_storages, task);
+        return;
+    }
+
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, g_strdup (response), g_free);
+    g_object_unref (task);
+}
+
+static gboolean
+query_sms_storages (GTask *task)
+{
+    if (g_task_return_error_if_cancelled (task))
+        g_object_unref (task);
+    else
+        mm_base_modem_at_command (g_task_get_source_object (task), "+CPMS=?", 3, FALSE,
+                                  (GAsyncReadyCallback) sms_storages_ready, task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+load_supported_storages (MMIfaceModemMessaging *self, GAsyncReadyCallback callback, gpointer data)
+{
+    GTask *task;
+
+    task = g_task_new (self, mm_base_modem_peek_cancellable (MM_BASE_MODEM (self)), callback, data);
+    g_task_set_task_data (task, GUINT_TO_POINTER (20), NULL);
+    query_sms_storages (task);
+}
+
+static gboolean
+load_supported_storages_finish (MMIfaceModemMessaging *self, GAsyncResult *res,
+                                GArray **mem1, GArray **mem2, GArray **mem3, GError **error)
+{
+    g_autofree gchar *response = g_task_propagate_pointer (G_TASK (res), error);
+
+    return response && mm_3gpp_parse_cpms_test_response (response, mem1, mem2, mem3, error);
+}
+
+static void
+messaging_iface_init (MMIfaceModemMessagingInterface *iface)
+{
+    iface->load_supported_storages = load_supported_storages;
+    iface->load_supported_storages_finish = load_supported_storages_finish;
 }
 
 static void
