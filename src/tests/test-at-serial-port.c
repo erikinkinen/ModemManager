@@ -155,6 +155,49 @@ at_serial_parse_error (void)
     _run_parse_test (parse_error_tests, G_N_ELEMENTS(parse_error_tests));
 }
 
+static void
+at_serial_parse_call_end (void)
+{
+    static const struct {
+        const gchar       *text;
+        MMConnectionError  code;
+    } results[] = {
+        { "NO CARRIER",  MM_CONNECTION_ERROR_NO_CARRIER },
+        { "BUSY",        MM_CONNECTION_ERROR_BUSY },
+        { "NO ANSWER",   MM_CONNECTION_ERROR_NO_ANSWER },
+        { "NO DIALTONE", MM_CONNECTION_ERROR_NO_DIALTONE },
+    };
+    gpointer parser;
+    guint    i;
+
+    parser = mm_serial_parser_v1_new ();
+    for (i = 0; i < G_N_ELEMENTS (results); i++) {
+        guint j;
+
+        for (j = 0; j < 2; j++) {
+            g_autoptr(GString) response = g_string_new (j ? "\n" : "\r\n");
+            g_autoptr(GError)  error = NULL;
+
+            g_string_append (response, results[i].text);
+            g_string_append_c (response, '\r');
+            g_assert_false (mm_serial_parser_v1_parse (parser, response, NULL, &error));
+            g_assert_no_error (error);
+
+            g_string_append_c (response, '\n');
+            g_assert_true (mm_serial_parser_v1_parse (parser, response, NULL, &error));
+            g_assert_error (error, MM_CONNECTION_ERROR, (gint) results[i].code);
+        }
+    }
+    {
+        g_autoptr(GString) response = g_string_new ("\r\n+TEST: BUSY\r\n");
+        g_autoptr(GError)  error = NULL;
+
+        g_assert_false (mm_serial_parser_v1_parse (parser, response, NULL, &error));
+        g_assert_no_error (error);
+    }
+    mm_serial_parser_v1_destroy (parser);
+}
+
 int main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
@@ -162,6 +205,7 @@ int main (int argc, char **argv)
     g_test_add_func ("/ModemManager/AT-serial/echo-removal", at_serial_echo_removal);
     g_test_add_func ("/ModemManager/AT-serial/parse-ok", at_serial_parse_ok);
     g_test_add_func ("/ModemManager/AT-serial/parse-error", at_serial_parse_error);
+    g_test_add_func ("/ModemManager/AT-serial/parse-call-end", at_serial_parse_call_end);
 
     return g_test_run ();
 }
