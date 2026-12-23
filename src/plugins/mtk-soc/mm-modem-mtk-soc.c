@@ -21,6 +21,7 @@
 #include "mm-modem-mtk-soc.h"
 #include "mm-modem-mtk-soc-private.h"
 #include "mm-mtk-gen93-bearer.h"
+#include "mm-mtk-gen93.h"
 #include "mm-mtk-soc-card.h"
 #include "mm-mtk-gen93-ims.h"
 #include "mm-mt6293.h"
@@ -128,9 +129,70 @@ power_down (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
 }
 
 static gboolean
-power_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+command_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
 {
     return mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error) != NULL;
+}
+
+static void
+load_supported_modes (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    g_autoptr(GTask) task = g_task_new (self, NULL, callback, data);
+    GArray *modes = g_array_new (FALSE, FALSE, sizeof (MMModemModeCombination));
+    const MMMtkGen93Mode *mode;
+
+    for (mode = mm_mtk_gen93_modes; mode->erat; mode++) {
+        MMModemModeCombination combination = { mode->allowed, MM_MODEM_MODE_NONE };
+
+        g_array_append_val (modes, combination);
+    }
+    g_task_return_pointer (task, modes, (GDestroyNotify) g_array_unref);
+}
+
+static GArray *
+load_supported_modes_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+load_current_modes (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+ERAT?", 5, FALSE, callback, data);
+}
+
+static gboolean
+load_current_modes_finish (MMIfaceModem *self, GAsyncResult *res,
+                           MMModemMode *allowed, MMModemMode *preferred, GError **error)
+{
+    const gchar *response = mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
+    MMModemMode mode;
+
+    if (!response)
+        return FALSE;
+    mode = mm_mtk_gen93_parse_erat (response);
+    if (mode == MM_MODEM_MODE_NONE) {
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Unexpected MediaTek SoC modem +ERAT response");
+        return FALSE;
+    }
+    *allowed = mode;
+    *preferred = MM_MODEM_MODE_NONE;
+    return TRUE;
+}
+
+static void
+set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferred,
+                   GAsyncReadyCallback callback, gpointer data)
+{
+    g_autofree gchar *command = mm_mtk_gen93_build_erat (allowed, preferred);
+
+    if (!command) {
+        g_task_report_new_error (self, callback, data, set_current_modes,
+                                 MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "Unsupported MediaTek SoC modem mode combination");
+        return;
+    }
+    mm_base_modem_at_command (MM_BASE_MODEM (self), command, 30, FALSE, callback, data);
 }
 
 typedef struct {
@@ -241,9 +303,15 @@ modem_iface_init (MMIfaceModemInterface *iface)
     iface->load_power_state = load_power_state;
     iface->load_power_state_finish = load_power_state_finish;
     iface->modem_power_up = power_up;
-    iface->modem_power_up_finish = power_finish;
+    iface->modem_power_up_finish = command_finish;
     iface->modem_power_down = power_down;
-    iface->modem_power_down_finish = power_finish;
+    iface->modem_power_down_finish = command_finish;
+    iface->load_supported_modes = load_supported_modes;
+    iface->load_supported_modes_finish = load_supported_modes_finish;
+    iface->load_current_modes = load_current_modes;
+    iface->load_current_modes_finish = load_current_modes_finish;
+    iface->set_current_modes = set_current_modes;
+    iface->set_current_modes_finish = command_finish;
     mm_mtk_gen93_setup_bearer (iface);
 }
 

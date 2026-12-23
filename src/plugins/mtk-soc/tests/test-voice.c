@@ -206,6 +206,56 @@ test_handshake (void)
 }
 
 static void
+test_modes (void)
+{
+    const MMModemMode all = MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G;
+    const struct {
+        MMModemMode  allowed;
+        const gchar *command;
+        const gchar *response;
+    } cases[] = {
+        { MM_MODEM_MODE_2G, "+ERAT=0,0", "+ERAT: 0,0,0,0" },
+        { MM_MODEM_MODE_3G, "+ERAT=1,0", "+ERAT: 7,0,1,0" },
+        { MM_MODEM_MODE_4G, "+ERAT=3,0", "+ERAT: 0,0,3,0" },
+        { all,              "+ERAT=6,4", "+ERAT: 7,0,6,4" },
+    };
+    g_autofree gchar *automatic = NULL;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+        g_autofree gchar *command = NULL;
+
+        command = mm_mtk_gen93_build_erat (cases[i].allowed, MM_MODEM_MODE_NONE);
+        g_assert_cmpstr (command, ==, cases[i].command);
+        g_assert_cmpuint (mm_mtk_gen93_parse_erat (cases[i].response), ==, cases[i].allowed);
+    }
+    g_assert_null (mm_mtk_gen93_modes[i].erat);
+    automatic = mm_mtk_gen93_build_erat (MM_MODEM_MODE_ANY, MM_MODEM_MODE_NONE);
+    g_assert_cmpstr (automatic, ==, "+ERAT=6,4");
+    g_assert_cmpuint (mm_mtk_gen93_parse_erat ("+ERAT: 0,0,6,4"), ==, all);
+    g_assert_cmpuint (mm_mtk_gen93_parse_erat ("+ERAT: 7, 0, 3, 0"), ==, MM_MODEM_MODE_4G);
+}
+
+static void
+test_invalid_modes (void)
+{
+    static const gchar *const bad[] = {
+        NULL, "", "0,0,6,4", "+ERAT: 6,4", "+ERAT: 7,0,3", "+ERAT: 0,0,3,0,0",
+        "+ERAT: 0,,6,4", "+ERAT: a,0,6,4", "+ERAT: 7,0,6,4\r\nOK", "+ERAT: 7,0,3,00",
+        "+ERAT: 7,0,3,4", "+ERAT: 7,0,6,0", "+ERAT: 7,0,2,2", "+ERAT: 0,0,8,0"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (bad); i++)
+        g_assert_cmpuint (mm_mtk_gen93_parse_erat (bad[i]), ==, MM_MODEM_MODE_NONE);
+    g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_NONE, MM_MODEM_MODE_NONE));
+    g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_5G, MM_MODEM_MODE_NONE));
+    g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_2G | MM_MODEM_MODE_4G, MM_MODEM_MODE_NONE));
+    g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_4G, MM_MODEM_MODE_4G));
+    g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_ANY, MM_MODEM_MODE_3G));
+}
+
+static void
 test_registration (void)
 {
     g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_HOME, FALSE));
@@ -258,6 +308,8 @@ main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
     g_test_add_func ("/mtk-soc/platform", test_platform);
+    g_test_add_func ("/mtk-soc/network/modes", test_modes);
+    g_test_add_func ("/mtk-soc/network/invalid-modes", test_invalid_modes);
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);

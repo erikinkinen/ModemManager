@@ -17,6 +17,7 @@
 #define MM_MTK_GEN93_H
 
 #include <glib.h>
+#include <ModemManager.h>
 
 #include "mm-mt6293.h"
 
@@ -35,5 +36,16 @@ mm_mtk_gen93_ccmni_matches (guint transaction, guint index)
 {
     return index != G_MAXUINT && mm_mtk_gen93_ccmni_id (transaction) == index;
 }
+
+typedef struct {
+    MMModemMode  allowed;
+    const gchar *erat;
+} MMMtkGen93Mode;
+
+extern const MMMtkGen93Mode mm_mtk_gen93_modes[];
+
+MMModemMode mm_mtk_gen93_parse_erat (const gchar *response);
+gchar      *mm_mtk_gen93_build_erat (MMModemMode allowed,
+                                       MMModemMode preferred);
 
 #endif
