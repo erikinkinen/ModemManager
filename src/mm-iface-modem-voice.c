@@ -414,6 +414,7 @@ mm_iface_modem_voice_report_call (MMIfaceModemVoice *self,
 typedef struct {
     MMIfaceModemVoice *self;
     GList             *call_info_list;
+    MMBaseCall        *sole_call;
 } ReportAllCallsForeachContext;
 
 static void
@@ -428,9 +429,28 @@ report_all_calls_foreach (MMBaseCall                   *call,
     if (state == MM_CALL_STATE_TERMINATED)
         return;
 
+    /* A list request may have been in flight before Start was issued.
+     * That snapshot cannot establish the result of the pending dial. */
+    if (state == MM_CALL_STATE_DIALING && mm_base_call_defer_poll (call))
+        return;
+
     /* Iterate over the call info list */
     for (l = ctx->call_info_list; l; l = g_list_next (l)) {
         MMCallInfo *call_info = (MMCallInfo *)(l->data);
+
+        /* The first poll after a successful dial may already report
+         * alerting or active. Require one local call and one modem row
+         * in the original snapshot, before any matches were removed. */
+        if (ctx->sole_call == call &&
+            mm_base_call_get_ops (call)->allow_unidentified_dial &&
+            state == MM_CALL_STATE_DIALING &&
+            !mm_base_call_get_index (call) &&
+            !mm_base_call_get_multiparty (call) &&
+            mm_base_call_get_direction (call) == MM_CALL_DIRECTION_OUTGOING &&
+            call_info->direction == MM_CALL_DIRECTION_OUTGOING &&
+            (!call_info->number || !call_info->number[0]) &&
+            (call_info->state == MM_CALL_STATE_RINGING_OUT || call_info->state == MM_CALL_STATE_ACTIVE))
+            mm_base_call_set_index (call, call_info->index);
 
         /* if match found, delete item from list and halt iteration right away */
         if (match_single_call_info (ctx->self, call_info, call)) {
@@ -493,6 +513,8 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
     /* Iterate over all the calls already known to us.
      * Whenever a known call is updated, it will be removed from the call info list */
     ctx.self = self;
+    if (call_info_list && !call_info_list->next)
+        ctx.sole_call = mm_call_list_peek_single_modem_call (list);
     ctx.call_info_list = g_list_copy (call_info_list);
     mm_call_list_foreach_modem (list, (MMCallListForeachFunc)report_all_calls_foreach, &ctx);
 

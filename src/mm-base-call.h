@@ -58,6 +58,8 @@ typedef struct {
     gboolean unlisted_ringing;
     /* Start reconciles its own call list before returning. */
     gboolean defer_dial_polling;
+    /* A sole dial may advance before the first poll without a number. */
+    gboolean allow_unidentified_dial;
 
     /* Start the call */
     void     (* start)        (MMBaseCall *self,
