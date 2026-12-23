@@ -349,6 +349,22 @@ mm_port_serial_at_command (MMPortSerialAt *self,
                            GAsyncReadyCallback callback,
                            gpointer user_data)
 {
+    mm_port_serial_at_command_full (self, command, timeout_seconds, is_raw, allow_cached,
+                                    cancellable, NULL, NULL, callback, user_data);
+}
+
+void
+mm_port_serial_at_command_full (MMPortSerialAt *self,
+                                const char *command,
+                                guint32 timeout_seconds,
+                                gboolean is_raw,
+                                gboolean allow_cached,
+                                GCancellable *cancellable,
+                                MMPortSerialCommandCheck check,
+                                gpointer check_data,
+                                GAsyncReadyCallback callback,
+                                gpointer user_data)
+{
     GByteArray *buf;
     GTask *task;
 
@@ -365,14 +381,16 @@ mm_port_serial_at_command (MMPortSerialAt *self,
 
     task = g_task_new (self, NULL, callback, user_data);
 
-    mm_port_serial_command (MM_PORT_SERIAL (self),
-                            buf,
-                            timeout_seconds,
-                            allow_cached,
-                            is_raw, /* raw commands always run next, never queued last */
-                            cancellable,
-                            (GAsyncReadyCallback)serial_command_ready,
-                            task);
+    mm_port_serial_command_full (MM_PORT_SERIAL (self),
+                                 buf,
+                                 timeout_seconds,
+                                 allow_cached,
+                                 is_raw, /* raw commands always run next */
+                                 cancellable,
+                                 check,
+                                 check_data,
+                                 (GAsyncReadyCallback)serial_command_ready,
+                                 task);
     g_byte_array_unref (buf);
 }
 

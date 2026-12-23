@@ -531,16 +531,18 @@ at_command_ready (MMIfacePortAt *port,
     g_object_unref (task);
 }
 
-void
-mm_base_modem_at_command_full (MMBaseModem         *self,
-                               MMIfacePortAt       *port,
-                               const gchar         *command,
-                               guint                timeout,
-                               gboolean             allow_cached,
-                               gboolean             is_raw,
-                               GCancellable        *cancellable,
-                               GAsyncReadyCallback  callback,
-                               gpointer             user_data)
+static void
+at_command (MMBaseModem              *self,
+            MMIfacePortAt            *port,
+            const gchar              *command,
+            guint                     timeout,
+            gboolean                  allow_cached,
+            gboolean                  is_raw,
+            GCancellable             *cancellable,
+            MMPortSerialCommandCheck  check,
+            gpointer                  check_data,
+            GAsyncReadyCallback       callback,
+            gpointer                  user_data)
 {
     GCancellable     *task_cancellable;
     GCancellable     *parent_cancellable;
@@ -573,6 +575,13 @@ mm_base_modem_at_command_full (MMBaseModem         *self,
 
     g_task_set_task_data (task, ctx, (GDestroyNotify)at_command_context_free);
 
+    if (check) {
+        mm_port_serial_at_command_full (MM_PORT_SERIAL_AT (port), command, timeout,
+                                        FALSE, FALSE, task_cancellable, check, check_data,
+                                        (GAsyncReadyCallback) at_command_ready, task);
+        return;
+    }
+
     /* Go on with the command */
     mm_iface_port_at_command (
         ctx->port,
@@ -586,6 +595,47 @@ mm_base_modem_at_command_full (MMBaseModem         *self,
 }
 
 /******************************************************************************/
+
+void
+mm_base_modem_at_command_full (MMBaseModem         *self,
+                               MMIfacePortAt       *port,
+                               const gchar         *command,
+                               guint                timeout,
+                               gboolean             allow_cached,
+                               gboolean             is_raw,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    at_command (self, port, command, timeout, allow_cached, is_raw, cancellable,
+                NULL, NULL, callback, user_data);
+}
+
+void
+mm_base_modem_at_command_guarded (MMBaseModem              *self,
+                                  const gchar              *command,
+                                  guint                     timeout,
+                                  MMPortSerialCommandCheck  check,
+                                  gpointer                  check_data,
+                                  GAsyncReadyCallback       callback,
+                                  gpointer                  user_data)
+{
+    MMIfacePortAt *port;
+    GError *error = NULL;
+
+    g_return_if_fail (check != NULL);
+
+    port = mm_base_modem_peek_best_at_port (self, &error);
+    if (!port || !MM_IS_PORT_SERIAL_AT (port)) {
+        if (!error)
+            error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                         "Command requires a serial AT port");
+        g_task_report_error (self, callback, user_data, mm_base_modem_at_command_guarded, error);
+        return;
+    }
+    at_command (self, port, command, timeout, FALSE, FALSE, NULL,
+                check, check_data, callback, user_data);
+}
 
 void
 mm_base_modem_at_command (MMBaseModem         *self,

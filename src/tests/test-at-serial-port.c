@@ -15,7 +15,10 @@
 
 #include <config.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <glib.h>
+#include <glib-unix.h>
 
 #include "mm-port-serial-at.h"
 #include "mm-serial-parsers.h"
@@ -198,6 +201,127 @@ at_serial_parse_call_end (void)
     mm_serial_parser_v1_destroy (parser);
 }
 
+typedef struct {
+    gboolean allowed;
+    guint    checks;
+} CommandCheck;
+
+typedef struct {
+    GCancellable *cancellable;
+    CommandCheck  cancelled;
+    CommandCheck  stale;
+    CommandCheck  valid;
+    guint         writes;
+    guint         completions;
+} QueueTest;
+
+static gboolean
+command_allowed (gpointer user_data)
+{
+    CommandCheck *check = user_data;
+
+    check->checks++;
+    return check->allowed;
+}
+
+static gboolean
+queue_peer_ready (gint fd, GIOCondition condition, gpointer user_data)
+{
+    QueueTest   *test = user_data;
+    const gchar *expected = test->writes ? "AT+VALID\r\n" : "AT+FIRST\r\n";
+    const gchar  ok[] = "\r\nOK\r\n";
+    gchar        buf[32];
+    ssize_t      n;
+
+    g_assert_cmpuint (condition, ==, G_IO_IN);
+    g_assert_cmpuint (test->writes, <, 2);
+    n = read (fd, buf, sizeof (buf));
+    g_assert_cmpint (n, >, 0);
+    g_assert_cmpmem (buf, n, expected, strlen (expected));
+    if (!test->writes) {
+        /* Change eligibility while the first command still owns the port. */
+        g_assert_cmpuint (test->cancelled.checks + test->stale.checks + test->valid.checks, ==, 0);
+        g_cancellable_cancel (test->cancellable);
+        test->stale.allowed = FALSE;
+        test->valid.allowed = TRUE;
+    }
+    test->writes++;
+    g_assert_cmpint (write (fd, ok, sizeof (ok) - 1), ==, sizeof (ok) - 1);
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+queued_command_ready (GObject *object, GAsyncResult *res, gpointer user_data)
+{
+    QueueTest         *test = user_data;
+    g_autoptr(GError)  error = NULL;
+    g_autofree gchar  *response = NULL;
+
+    response = mm_port_serial_at_command_finish (MM_PORT_SERIAL_AT (object), res, &error);
+    switch (test->completions++) {
+    case 0:
+    case 3:
+        g_assert_no_error (error);
+        g_assert_cmpstr (response, ==, "");
+        break;
+    case 1:
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_assert_null (response);
+        break;
+    case 2:
+        g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED);
+        g_assert_null (response);
+        break;
+    default:
+        g_assert_not_reached ();
+    }
+}
+
+static void
+at_serial_queued_commands (void)
+{
+    g_autoptr(MMPortSerialAt) port = NULL;
+    g_autoptr(GCancellable)   cancellable = g_cancellable_new ();
+    g_autoptr(GError)         error = NULL;
+    QueueTest                 test = { .cancellable = cancellable };
+    gint                      fds[2];
+    guint                     watch;
+
+    g_assert_cmpint (socketpair (AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds), ==, 0);
+    port = g_object_new (MM_TYPE_PORT_SERIAL_AT,
+                         MM_PORT_DEVICE, "test",
+                         MM_PORT_SUBSYS, MM_PORT_SUBSYS_WWAN,
+                         MM_PORT_GROUP, MM_PORT_GROUP_USED,
+                         MM_PORT_TYPE, MM_PORT_TYPE_AT,
+                         MM_PORT_SERIAL_FD, fds[0],
+                         NULL);
+    mm_port_serial_at_set_response_parser (port, mm_serial_parser_v1_parse,
+                                           mm_serial_parser_v1_remove_echo,
+                                           mm_serial_parser_v1_new (), mm_serial_parser_v1_destroy);
+    g_assert_true (mm_port_serial_open (MM_PORT_SERIAL (port), &error));
+    g_assert_no_error (error);
+    watch = g_unix_fd_add (fds[1], G_IO_IN, queue_peer_ready, &test);
+
+    test.cancelled.allowed = test.stale.allowed = TRUE;
+    mm_port_serial_at_command (port, "+FIRST", 3, FALSE, FALSE, NULL, queued_command_ready, &test);
+    mm_port_serial_at_command_full (port, "+CANCEL", 3, FALSE, FALSE, cancellable,
+                                    command_allowed, &test.cancelled, queued_command_ready, &test);
+    mm_port_serial_at_command_full (port, "+STALE", 3, FALSE, FALSE, NULL,
+                                    command_allowed, &test.stale, queued_command_ready, &test);
+    mm_port_serial_at_command_full (port, "+VALID", 3, FALSE, FALSE, NULL,
+                                    command_allowed, &test.valid, queued_command_ready, &test);
+    while (test.completions < 4)
+        g_main_context_iteration (NULL, TRUE);
+    g_assert_cmpuint (test.writes, ==, 2);
+    g_assert_cmpuint (test.cancelled.checks, ==, 0);
+    g_assert_cmpuint (test.stale.checks, ==, 1);
+    g_assert_cmpuint (test.valid.checks, ==, 1);
+
+    g_source_remove (watch);
+    mm_port_serial_close (MM_PORT_SERIAL (port));
+    close (fds[1]);
+}
+
 int main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
@@ -206,6 +330,7 @@ int main (int argc, char **argv)
     g_test_add_func ("/ModemManager/AT-serial/parse-ok", at_serial_parse_ok);
     g_test_add_func ("/ModemManager/AT-serial/parse-error", at_serial_parse_error);
     g_test_add_func ("/ModemManager/AT-serial/parse-call-end", at_serial_parse_call_end);
+    g_test_add_func ("/ModemManager/AT-serial/queued-commands", at_serial_queued_commands);
 
     return g_test_run ();
 }

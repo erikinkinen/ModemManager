@@ -151,6 +151,22 @@ gboolean mm_port_serial_flush             (MMPortSerial *self,
                                            MMPortSerialFlushType type,
                                            GError **error);
 
+/* Called on the port context just before the first byte is written.
+ * The predicate must not dispatch events or modify the queue. Its data
+ * is borrowed until the command completion callback. */
+typedef gboolean (*MMPortSerialCommandCheck) (gpointer user_data);
+
+void mm_port_serial_command_full (MMPortSerial *self,
+                                  GByteArray *command,
+                                  guint32 timeout_seconds,
+                                  gboolean allow_cached,
+                                  gboolean run_next,
+                                  GCancellable *cancellable,
+                                  MMPortSerialCommandCheck check,
+                                  gpointer check_data,
+                                  GAsyncReadyCallback callback,
+                                  gpointer user_data);
+
 void        mm_port_serial_command        (MMPortSerial *self,
                                            GByteArray *command,
                                            guint32 timeout_seconds,

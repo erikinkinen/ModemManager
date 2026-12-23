@@ -104,6 +104,17 @@ void     mm_port_serial_at_set_response_parser (MMPortSerialAt *self,
                                                 gpointer user_data,
                                                 GDestroyNotify notify);
 
+void mm_port_serial_at_command_full (MMPortSerialAt *self,
+                                     const char *command,
+                                     guint32 timeout_seconds,
+                                     gboolean is_raw,
+                                     gboolean allow_cached,
+                                     GCancellable *cancellable,
+                                     MMPortSerialCommandCheck check,
+                                     gpointer check_data,
+                                     GAsyncReadyCallback callback,
+                                     gpointer user_data);
+
 void         mm_port_serial_at_command        (MMPortSerialAt *self,
                                                const char *command,
                                                guint32 timeout_seconds,

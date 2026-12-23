@@ -127,6 +127,8 @@ typedef struct {
     guint32 timeout;
     gboolean allow_cached;
     guint32 eagain_count;
+    MMPortSerialCommandCheck check;
+    gpointer check_data;
 
     guint32 idx;
     gboolean started;
@@ -158,6 +160,22 @@ mm_port_serial_command (MMPortSerial *self,
                         GAsyncReadyCallback callback,
                         gpointer user_data)
 {
+    mm_port_serial_command_full (self, command, timeout_seconds, allow_cached, run_next,
+                                 cancellable, NULL, NULL, callback, user_data);
+}
+
+void
+mm_port_serial_command_full (MMPortSerial *self,
+                             GByteArray *command,
+                             guint32 timeout_seconds,
+                             gboolean allow_cached,
+                             gboolean run_next,
+                             GCancellable *cancellable,
+                             MMPortSerialCommandCheck check,
+                             gpointer check_data,
+                             GAsyncReadyCallback callback,
+                             gpointer user_data)
+{
     CommandContext *ctx;
     GTask *task;
 
@@ -173,6 +191,8 @@ mm_port_serial_command (MMPortSerial *self,
     ctx->command = g_byte_array_ref (command);
     ctx->allow_cached = allow_cached;
     ctx->timeout = timeout_seconds;
+    ctx->check = check;
+    ctx->check_data = check_data;
 
     /* Only accept about 3 seconds of EAGAIN for this command */
     if (self->priv->send_delay && mm_port_get_subsys (MM_PORT (self)) == MM_PORT_SUBSYS_TTY)
@@ -837,6 +857,22 @@ port_serial_queue_process (gpointer data)
         }
 
         /* Cached reply wasn't found, keep on */
+    }
+
+    /* A queued command may have become invalid while another command
+     * owned the port. Recheck on EAGAIN until the first byte is written.
+     * Once transmission starts we must finish the frame. */
+    if (!ctx->idx) {
+        if (g_cancellable_set_error_if_cancelled (g_task_get_cancellable (task), &error)) {
+            port_serial_got_response (self, NULL, error);
+            return G_SOURCE_REMOVE;
+        }
+        if (ctx->check && !ctx->check (ctx->check_data)) {
+            error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                         "Serial command is no longer applicable");
+            port_serial_got_response (self, NULL, error);
+            return G_SOURCE_REMOVE;
+        }
     }
 
     /* If error, report it */

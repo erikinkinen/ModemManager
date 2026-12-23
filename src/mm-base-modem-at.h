@@ -190,6 +190,16 @@ const gchar *mm_base_modem_at_command_finish (MMBaseModem          *self,
                                               GAsyncResult         *res,
                                               GError              **error);
 
+/* Uncached serial commands with a precondition at dispatch time.
+ * The caller keeps check_data alive until the completion callback. */
+void mm_base_modem_at_command_guarded (MMBaseModem              *self,
+                                       const gchar              *command,
+                                       guint                     timeout,
+                                       MMPortSerialCommandCheck  check,
+                                       gpointer                  check_data,
+                                       GAsyncReadyCallback       callback,
+                                       gpointer                  user_data);
+
 /* Fully detailed AT command handling, when specific AT port and/or explicit
  * cancellations need to be used. */
 void         mm_base_modem_at_command_full        (MMBaseModem          *self,
