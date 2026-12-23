@@ -54,6 +54,7 @@ typedef struct {
     gchar *apn;
     gboolean allow_roaming;
     gboolean initial;
+    MMBearerAllowedAuth allowed_auth;
     gchar *ip;
     guint step;
     guint aid;
@@ -308,6 +309,7 @@ initial_apn_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     else {
         g_free (self->initial_apn);
         self->initial_apn = g_steal_pointer (&act->apn);
+        self->initial_auth = act->allowed_auth;
         g_task_return_boolean (task, TRUE);
     }
     g_object_unref (task);
@@ -396,6 +398,7 @@ load_initial_settings (MMIfaceModem3gpp *self, GAsyncReadyCallback callback, gpo
     props = mm_bearer_properties_new ();
     mm_bearer_properties_set_apn (props, apn);
     mm_bearer_properties_set_ip_type (props, MM_BEARER_IP_FAMILY_IPV4);
+    mm_bearer_properties_set_allowed_auth (props, ((MMModemMtkSoc *) self)->initial_auth);
     g_task_return_pointer (task, props, g_object_unref);
 }
 
@@ -415,9 +418,11 @@ set_initial_settings (MMIfaceModem3gpp *self, MMBearerProperties *props,
     GTask *task = g_task_new (self, NULL, callback, data);
     Activation *act;
 
+    /* NetworkManager offers a mask of acceptable methods, including
+     * NONE for a profile which does not require authentication. */
     if (!mm_mtk_soc_apn_valid (apn) ||
         (ip != MM_BEARER_IP_FAMILY_IPV4 && ip != MM_BEARER_IP_FAMILY_NONE && ip != MM_BEARER_IP_FAMILY_ANY) ||
-        (auth != MM_BEARER_ALLOWED_AUTH_UNKNOWN && auth != MM_BEARER_ALLOWED_AUTH_NONE) ||
+        (auth != MM_BEARER_ALLOWED_AUTH_UNKNOWN && !(auth & MM_BEARER_ALLOWED_AUTH_NONE)) ||
         mm_bearer_properties_get_user (props) || mm_bearer_properties_get_password (props)) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                  "MT6293 initial attach requires an IPv4 APN without credentials");
@@ -427,6 +432,7 @@ set_initial_settings (MMIfaceModem3gpp *self, MMBearerProperties *props,
     act = g_new0 (Activation, 1);
     act->apn = g_strdup (apn);
     act->initial = TRUE;
+    act->allowed_auth = auth;
     g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
     mm_base_modem_at_command (MM_BASE_MODEM (self), "+EAPNLOCK=1", 10, FALSE,
                               (GAsyncReadyCallback) profile_ready, task);
