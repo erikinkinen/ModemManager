@@ -353,7 +353,7 @@ dispatch (MMMtkGen93Fs *self, guint op, Arg *a, guint count, GByteArray *out)
 {
     static const guint8 arities[] = {
         [1] = 2, [2] = 3, [3] = 2, [4] = 3, [5] = 1, [7] = 1, [9] = 1,
-        [14] = 2, [16] = 1, [34] = 2,
+        [14] = 2, [15] = 1, [16] = 1, [34] = 2,
     };
     g_autofree gchar *leaf = NULL;
     g_autofree guint8 *data = NULL;
@@ -381,12 +381,25 @@ dispatch (MMMtkGen93Fs *self, guint op, Arg *a, guint count, GByteArray *out)
     case 0x1022:
         return compact (self, a[0], a[1], out);
     case 0x1007:
+    case 0x100f:
     case 0x1010:
-        dir = resolve_parent (self, a[0], op == 0x1007, &leaf);
+        dir = resolve_parent (self, a[0], op != 0x1010, &leaf);
         if (dir < 0)
             goto fail;
-        ret = op == 0x1007 ? mkdirat (dir, leaf, 0700) :
-                              fstatat (dir, leaf, &st, AT_SYMLINK_NOFOLLOW);
+        if (op == 0x1007)
+            ret = mkdirat (dir, leaf, 0700);
+        else {
+            ret = fstatat (dir, leaf, &st, AT_SYMLINK_NOFOLLOW);
+            if (!ret && op == 0x100f) {
+                /* Only remove regular files through the private overlay.
+                 * unlinkat never follows the final component. */
+                if (!S_ISREG (st.st_mode)) {
+                    close (dir);
+                    return FALSE;
+                }
+                ret = unlinkat (dir, leaf, 0);
+            }
+        }
         saved = errno;
         close (dir);
         errno = saved;
