@@ -55,6 +55,7 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMSmsAt, g_object_unref)
 
 MMBaseSms *mm_sms_at_new (MMBaseModem  *modem,
                           gboolean      is_3gpp,
-                          MMSmsStorage  default_storage);
+                          MMSmsStorage  default_storage,
+                          GArray       *writable_storages);
 
 #endif /* MM_SMS_AT_H */

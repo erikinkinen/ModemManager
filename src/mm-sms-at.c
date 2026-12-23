@@ -791,7 +791,8 @@ sms_delete (MMBaseSms           *sms,
 MMBaseSms *
 mm_sms_at_new (MMBaseModem  *modem,
                gboolean      is_3gpp,
-               MMSmsStorage  default_storage)
+               MMSmsStorage  default_storage,
+               GArray       *writable_storages)
 {
     MMBaseSms *sms;
 
@@ -799,6 +800,7 @@ mm_sms_at_new (MMBaseModem  *modem,
                                      MM_BIND_TO, G_OBJECT (modem),
                                      MM_BASE_SMS_IS_3GPP, is_3gpp,
                                      MM_BASE_SMS_DEFAULT_STORAGE, default_storage,
+                                     MM_BASE_SMS_SUPPORTED_STORAGES, writable_storages,
                                      NULL));
     MM_SMS_AT (sms)->priv->modem = g_object_ref (modem);
     return sms;

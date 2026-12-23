@@ -193,6 +193,7 @@ gboolean mm_iface_modem_messaging_is_storage_supported_for_receiving (MMIfaceMod
                                                                       MMSmsStorage storage,
                                                                       GError **error);
 
+GArray *mm_iface_modem_messaging_peek_writable_storages (MMIfaceModemMessaging *self);
 MMSmsStorage mm_iface_modem_messaging_get_default_storage (MMIfaceModemMessaging *self);
 
 /* SMS creation */

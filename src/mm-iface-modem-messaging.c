@@ -534,13 +534,19 @@ is_storage_supported (GArray *supported,
     return FALSE;
 }
 
+GArray *
+mm_iface_modem_messaging_peek_writable_storages (MMIfaceModemMessaging *self)
+{
+    /* Store only requires mem2, even if a storage cannot receive messages. */
+    return get_storage_context (self)->supported_mem2;
+}
+
 gboolean
 mm_iface_modem_messaging_is_storage_supported_for_storing (MMIfaceModemMessaging *self,
                                                            MMSmsStorage storage,
                                                            GError **error)
 {
-    /* mem2 is for storing */
-    return is_storage_supported ((get_storage_context (self))->supported_mem2,
+    return is_storage_supported (mm_iface_modem_messaging_peek_writable_storages (self),
                                  storage,
                                  "storing",
                                  error);
