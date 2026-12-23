@@ -8432,6 +8432,12 @@ set_voice_in_call_unsolicited_events_handlers (MMBroadbandModem *self,
             enable ? (MMPortSerialAtUnsolicitedMsgFn) in_call_event_received : NULL,
             enable ? self : NULL,
             NULL);
+
+        /* These indications are also final results for a subsequent dial.
+         * A NULL handler still consumes matching lines. Leave them to the
+         * solicited parser until the next in-call handler is installed. */
+        if (!enable)
+            mm_port_serial_at_enable_unsolicited_msg_handler (ports[i], in_call_event_regex, FALSE);
     }
 }
 

@@ -15,6 +15,7 @@
 
 #include <glib.h>
 #include <glib-object.h>
+#include <gio/gunixsocketaddress.h>
 #include <string.h>
 #include <stdio.h>
 #include <locale.h>
@@ -23,9 +24,11 @@
 #include <libmm-glib.h>
 
 #include "mm-base-call.h"
+#include "mm-broadband-modem.h"
 #include "mm-context.h"
 #include "mm-call-list.h"
 #include "mm-iface-modem-voice.h"
+#include "mm-kernel-device-generic.h"
 #include "fake-modem.h"
 #include "fake-call.h"
 #include "mm-log.h"
@@ -845,6 +848,117 @@ test_ims_early_hangup (TestFixture *tf, gconstpointer unused)
     provider_stop (&p);
 }
 
+/****************************************************************/
+/* Call-end indications and solicited dial results share the same port. */
+
+static void
+voice_ready (GObject      *source,
+             GAsyncResult *res,
+             gpointer      user_data)
+{
+    GAsyncResult **result = user_data;
+
+    *result = g_object_ref (res);
+}
+
+static void
+test_call_end_handler (void)
+{
+    const gchar                       *drivers[] = { "virtual", NULL };
+    g_autofree gchar                  *uuid = g_uuid_string_random ();
+    g_autofree gchar                  *name = g_strconcat ("abstract:", uuid, NULL);
+    g_autoptr(GSocketAddress)          address = NULL;
+    g_autoptr(GSocket)                 listener = NULL;
+    g_autoptr(GSocket)                 peer = NULL;
+    g_autoptr(GSocketConnection)       connection = NULL;
+    g_autoptr(MMKernelEventProperties) properties = mm_kernel_event_properties_new ();
+    g_autoptr(MMKernelDevice)          device = NULL;
+    g_autoptr(MMBroadbandModem)        modem = NULL;
+    g_autoptr(GError)                  error = NULL;
+    GInputStream                      *input;
+    GOutputStream                     *output;
+    MMIfaceModemVoice                 *voice;
+    MMIfaceModemVoiceInterface        *iface;
+    MMPortSerial                      *port;
+    guint                              i;
+
+    g_assert_true (mm_log_setup ("ERR", NULL, FALSE, FALSE, FALSE, FALSE, &error));
+    address = g_unix_socket_address_new_with_type (name, -1, G_UNIX_SOCKET_ADDRESS_ABSTRACT);
+    listener = g_socket_new (G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, &error);
+    g_assert_no_error (error);
+    g_assert_true (g_socket_bind (listener, address, FALSE, &error));
+    g_assert_true (g_socket_listen (listener, &error));
+    g_socket_set_blocking (listener, FALSE);
+
+    mm_kernel_event_properties_set_action (properties, "add");
+    mm_kernel_event_properties_set_subsystem (properties, "virtual");
+    mm_kernel_event_properties_set_name (properties, name);
+    device = mm_kernel_device_generic_new_with_rules (properties, NULL, &error);
+    g_assert_no_error (error);
+    modem = mm_broadband_modem_new ("test", "/virtual", drivers, "generic", 0, 0);
+    g_assert_true (mm_base_modem_grab_port (MM_BASE_MODEM (modem), device, MM_PORT_GROUP_USED,
+                                          MM_PORT_TYPE_AT, MM_PORT_SERIAL_AT_FLAG_PRIMARY, &error));
+    g_assert_true (mm_base_modem_organize_ports (MM_BASE_MODEM (modem), &error));
+    port = MM_PORT_SERIAL (mm_base_modem_peek_port_primary (MM_BASE_MODEM (modem)));
+    g_assert_true (mm_port_serial_open (port, &error));
+    peer = g_socket_accept (listener, NULL, &error);
+    g_assert_no_error (error);
+    g_socket_set_timeout (peer, 1);
+    connection = g_socket_connection_factory_create_connection (peer);
+    input = g_io_stream_get_input_stream (G_IO_STREAM (connection));
+    output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
+    voice = MM_IFACE_MODEM_VOICE (modem);
+    iface = MM_IFACE_MODEM_VOICE_GET_IFACE (voice);
+
+    /* Keep the same AT port open across cleanup and reinstallation. */
+    for (i = 0; i < 2; i++) {
+        g_autoptr(MMCallList)   list = mm_call_list_new ();
+        g_autoptr(MMBaseCall)   active = NULL;
+        g_autoptr(MMBaseCall)   next = NULL;
+        g_autoptr(GAsyncResult) result = NULL;
+        const gchar             end[] = "\r\nNO CARRIER\r\n";
+        const gchar             dial[] = "ATDtest;\r\n";
+        const gchar             busy[] = "\r\nBUSY\r\n";
+        gchar                   buf[sizeof (dial) - 1];
+        gsize                   n_read;
+
+        g_object_set (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, list, NULL);
+        active = iface->create_call (voice, MM_CALL_DIRECTION_OUTGOING, "test", 0);
+        mm_call_list_add_call (list, active);
+        mm_base_call_change_state (active, MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_ACCEPTED);
+
+        iface->setup_in_call_unsolicited_events (voice, voice_ready, &result);
+        WAIT_FOR (result != NULL);
+        g_assert_true (iface->setup_in_call_unsolicited_events_finish (voice, result, &error));
+        g_clear_object (&result);
+        g_assert_true (g_output_stream_write_all (output, end, sizeof (end) - 1, NULL, NULL, &error));
+        WAIT_FOR (mm_base_call_get_state (active) == MM_CALL_STATE_TERMINATED);
+
+        iface->cleanup_in_call_unsolicited_events (voice, voice_ready, &result);
+        WAIT_FOR (result != NULL);
+        g_assert_true (iface->cleanup_in_call_unsolicited_events_finish (voice, result, &error));
+        g_clear_object (&result);
+        g_object_set (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, NULL, NULL);
+
+        /* An immediate result must reach the pending command before
+         * unsolicited handling is set up again for the next call. */
+        next = iface->create_call (voice, MM_CALL_DIRECTION_OUTGOING, "test", 0);
+        mm_base_call_get_ops (next)->start (next, NULL, voice_ready, &result);
+        WAIT_FOR (g_socket_condition_check (peer, G_IO_IN) & G_IO_IN);
+        g_assert_true (g_input_stream_read_all (input, buf, sizeof (buf), &n_read, NULL, &error));
+        g_assert_cmpmem (buf, n_read, dial, sizeof (dial) - 1);
+        g_assert_true (g_output_stream_write_all (output, busy, sizeof (busy) - 1, NULL, NULL, &error));
+        WAIT_FOR (result != NULL);
+        g_assert_false (mm_base_call_get_ops (next)->start_finish (next, result, &error));
+        g_assert_error (error, MM_CONNECTION_ERROR, MM_CONNECTION_ERROR_BUSY);
+        g_clear_error (&error);
+    }
+
+    mm_port_serial_close (port);
+    g_clear_object (&modem);
+    mm_log_shutdown ();
+}
+
 static const Testcase tests[] = {
     {
         .desc = "/MM/Call/DTMF/send-one-accept-len",
@@ -918,6 +1032,7 @@ int main (int argc, char **argv)
     g_test_init (&argc, &argv, NULL);
     mm_context_init (G_N_ELEMENTS (test_args), (gchar **) test_args);
 
+    g_test_add_func ("/MM/Call/AT/end-handler", test_call_end_handler);
     TCASE ("/MM/Call/IMS/provider", NULL, test_ims_provider);
     TCASE ("/MM/Call/IMS/early-hangup", NULL, test_ims_early_hangup);
     for (i = 0; i < G_N_ELEMENTS (tests); i++) {
