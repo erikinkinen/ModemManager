@@ -102,14 +102,14 @@ mm_iface_modem_voice_authorize_outgoing_call (MMIfaceModemVoice  *self,
 
     /* If we're not in emergency mode, the call (emergency or normal) is always allowed */
     if (!emergency_only) {
-        mm_obj_dbg (self, "voice call to %s allowed", number);
+        mm_obj_dbg (self, "voice call to %s allowed", mm_log_str_personal_info (number));
         call_allowed = TRUE;
         goto out;
     }
 
     for (i = 0; i < G_N_ELEMENTS (always_valid_emergency_numbers); i++) {
         if (g_strcmp0 (number, always_valid_emergency_numbers[i]) == 0) {
-            mm_obj_dbg (self, "voice call to %s allowed: emergency call number always valid", number);
+            mm_obj_dbg (self, "voice call to %s allowed: emergency call number always valid", mm_log_str_personal_info (number));
             call_allowed = TRUE;
             goto out;
         }
@@ -123,22 +123,22 @@ mm_iface_modem_voice_authorize_outgoing_call (MMIfaceModemVoice  *self,
         /* If no SIM available, some additional numbers may be valid emergency numbers */
         for (i = 0; i < G_N_ELEMENTS (no_sim_valid_emergency_numbers); i++) {
             if (g_strcmp0 (number, no_sim_valid_emergency_numbers[i]) == 0) {
-                mm_obj_dbg (self, "voice call to %s allowed: emergency call number valid when no SIM", number);
+                mm_obj_dbg (self, "voice call to %s allowed: emergency call number valid when no SIM", mm_log_str_personal_info (number));
                 call_allowed = TRUE;
                 goto out;
             }
         }
 
-        mm_obj_dbg (self, "voice call to %s NOT allowed: not a valid emergency call number when no SIM", number);
+        mm_obj_dbg (self, "voice call to %s NOT allowed: not a valid emergency call number when no SIM", mm_log_str_personal_info (number));
         goto out;
     }
 
     /* Check if the number is programmed in EF_ECC */
     if (mm_base_sim_is_emergency_number (sim, number)) {
-        mm_obj_dbg (self, "voice call to %s allowed: emergency call number programmed in the SIM", number);
+        mm_obj_dbg (self, "voice call to %s allowed: emergency call number programmed in the SIM", mm_log_str_personal_info (number));
         call_allowed = TRUE;
     } else
-        mm_obj_dbg (self, "voice call to %s NOT allowed: not a valid emergency call number programmed in the SIM", number);
+        mm_obj_dbg (self, "voice call to %s NOT allowed: not a valid emergency call number programmed in the SIM", mm_log_str_personal_info (number));
 
  out:
 
@@ -272,7 +272,7 @@ match_single_call_info (MMIfaceModemVoice *self,
      * needs to have the number provided.
      */
     if (call_info->number && !number) {
-        mm_obj_dbg (self, "  number set: %s", call_info->number);
+        mm_obj_dbg (self, "  number set: %s", mm_log_str_personal_info (call_info->number));
         mm_base_call_set_number (call, call_info->number);
     }
 
@@ -344,7 +344,7 @@ mm_iface_modem_voice_report_call (MMIfaceModemVoice *self,
                 call_info->index,
                 mm_call_direction_get_string (call_info->direction),
                 mm_call_state_get_string (call_info->state),
-                call_info->number ? call_info->number : "n/a");
+                call_info->number ? mm_log_str_personal_info (call_info->number) : "n/a");
 
     g_object_get (MM_BASE_MODEM (self),
                   MM_IFACE_MODEM_VOICE_CALL_LIST, &list,
@@ -472,7 +472,7 @@ report_all_calls_foreach (MMBaseCall                   *call,
                 mm_base_call_get_path (call),
                 mm_call_direction_get_string (mm_base_call_get_direction (call)),
                 mm_call_state_get_string (state),
-                mm_base_call_get_number (call),
+                mm_log_str_personal_info (mm_base_call_get_number (call)),
                 mm_base_call_get_index (call));
     mm_base_call_change_state (call, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_UNKNOWN);
 }
@@ -498,7 +498,7 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
                     call_info->index,
                     mm_call_direction_get_string (call_info->direction),
                     mm_call_state_get_string (call_info->state),
-                    call_info->number ? call_info->number : "n/a");
+                    call_info->number ? mm_log_str_personal_info (call_info->number) : "n/a");
     }
 
     /* Retrieve list of known calls */
@@ -531,7 +531,7 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
 
         if (call_info->direction == MM_CALL_DIRECTION_OUTGOING) {
             mm_obj_warn (self, "unexpected outgoing call to number '%s' reported in call list: state %s",
-                         call_info->number ? call_info->number : "n/a",
+                         call_info->number ? mm_log_str_personal_info (call_info->number) : "n/a",
                          mm_call_state_get_string (call_info->state));
             continue;
         }
@@ -543,7 +543,7 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
             if ((call_info->state != MM_CALL_STATE_RINGING_IN) &&
                 (call_info->state != MM_CALL_STATE_WAITING)) {
                     mm_obj_warn (self, "unexpected incoming call to number '%s' reported in call list: state %s",
-                                 call_info->number ? call_info->number : "n/a",
+                                 call_info->number ? mm_log_str_personal_info (call_info->number) : "n/a",
                                  mm_call_state_get_string (call_info->state));
                     continue;
             }
@@ -566,7 +566,7 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
         }
 
         mm_obj_warn (self, "unexpected call to number '%s' reported in call list: state %s, direction unknown",
-                     call_info->number ? call_info->number : "n/a",
+                     call_info->number ? mm_log_str_personal_info (call_info->number) : "n/a",
                      mm_call_state_get_string (call_info->state));
     }
     g_list_free (ctx.call_info_list);

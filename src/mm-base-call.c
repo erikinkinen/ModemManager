@@ -484,7 +484,7 @@ handle_deflect_ready (MMBaseCall           *self,
         return;
     }
 
-    mm_obj_msg (self, "call is deflected to '%s'", ctx->number);
+    mm_obj_msg (self, "call is deflected to '%s'", mm_log_str_personal_info (ctx->number));
     mm_base_call_change_state (ctx->self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_DEFLECTED);
     mm_gdbus_call_complete_deflect (MM_GDBUS_CALL (ctx->self), ctx->invocation);
     handle_deflect_context_free (ctx);
