@@ -49,6 +49,26 @@ single_call (MMBaseModem *modem, MMBaseCall *self)
     return list && mm_call_list_peek_single_modem_call (list) == self;
 }
 
+/* ATA, CHLD=0 and CHUP do not include a call identifier. Another call
+ * may have arrived while the AT port was busy with a prior command.
+ * The operation's GTask holds the original call until completion. */
+static gboolean
+still_current (gpointer data)
+{
+    MMBaseCall *self = data;
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    return mm_base_call_get_state (self) != MM_CALL_STATE_TERMINATED &&
+           single_call (modem, self);
+}
+
+static gboolean
+still_ringing (gpointer data)
+{
+    return mm_base_call_get_state (data) == MM_CALL_STATE_RINGING_IN && still_current (data);
+}
+
 /* Only one outgoing voice call can be attributed to this dial attempt.
  * The modem may already have progressed to alerting or connected while
  * the command response was missing. Never retry ATD on a timeout. */
@@ -266,6 +286,10 @@ answered (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 
     /* Even an error or timeout can leave a network call active. */
     mm_base_modem_at_command_finish (modem, res, &ctx->error);
+    if (g_error_matches (ctx->error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED)) {
+        finish_answer (task, g_steal_pointer (&ctx->error));
+        return;
+    }
     ctx->deadline = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
     check_answer (task);
 }
@@ -296,7 +320,8 @@ accept_call (MMBaseCall *self, GAsyncReadyCallback callback, gpointer data)
     g_task_set_task_data (task, ctx, (GDestroyNotify) answer_context_free);
     call->answer_requested = TRUE;
     call->answer_pending = TRUE;
-    mm_base_modem_at_command (modem, "ATA", 5, FALSE, (GAsyncReadyCallback) answered, task);
+    mm_base_modem_at_command_guarded (modem, "ATA", 5, still_ringing, self,
+                                      (GAsyncReadyCallback) answered, task);
 }
 
 static void
@@ -366,9 +391,15 @@ check_decline (GTask *task)
 static void
 declined (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
+    g_autoptr(GError) error = NULL;
     gint64 *deadline;
 
-    mm_base_modem_at_command_finish (modem, res, NULL);
+    mm_base_modem_at_command_finish (modem, res, &error);
+    if (g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED)) {
+        g_task_return_error (task, g_steal_pointer (&error));
+        g_object_unref (task);
+        return;
+    }
     deadline = g_new (gint64, 1);
     *deadline = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
     g_task_set_task_data (task, deadline, g_free);
@@ -391,11 +422,11 @@ dispatch_hangup (GTask *task, gboolean answered_call)
     }
     /* CHUP returns OK but leaves an offered incoming call ringing. */
     if (!answered_call && state == MM_CALL_STATE_RINGING_IN)
-        mm_base_modem_at_command (modem, "+CHLD=0", 3, FALSE,
-                                  (GAsyncReadyCallback) declined, task);
+        mm_base_modem_at_command_guarded (modem, "+CHLD=0", 3, still_ringing, self,
+                                          (GAsyncReadyCallback) declined, task);
     else
-        mm_base_modem_at_command (modem, "+CHUP", 5, FALSE,
-                                  (GAsyncReadyCallback) released, task);
+        mm_base_modem_at_command_guarded (modem, "+CHUP", 5, still_current, self,
+                                          (GAsyncReadyCallback) released, task);
 }
 
 static void
