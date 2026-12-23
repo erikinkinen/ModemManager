@@ -127,6 +127,8 @@ void                 mm_base_call_set_ip_ops (MMBaseCall          *self,
                                               const MMBaseCallOps *ops);
 gboolean             mm_base_call_is_ip      (MMBaseCall          *self);
 gboolean             mm_base_call_defer_poll (MMBaseCall          *self);
+gboolean             mm_base_call_report_dial_error (MMBaseCall        *self,
+                                                     MMConnectionError  code);
 
 void             mm_base_call_export         (MMBaseCall *self);
 void             mm_base_call_unexport       (MMBaseCall *self);

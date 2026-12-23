@@ -103,6 +103,20 @@ connection_error_get_string (MMConnectionError code)
     return (code < G_N_ELEMENTS (connection_error_messages)) ? connection_error_messages[code] : NULL;
 }
 
+/* Both the AT response parser and the in-call indication handler use
+ * the first capture group of mm_call_end_regex_get(). */
+MMConnectionError
+mm_connection_error_from_result (const gchar *result)
+{
+    if (g_str_equal (result, "BUSY"))
+        return MM_CONNECTION_ERROR_BUSY;
+    if (g_str_equal (result, "NO ANSWER"))
+        return MM_CONNECTION_ERROR_NO_ANSWER;
+    if (g_str_equal (result, "NO DIALTONE"))
+        return MM_CONNECTION_ERROR_NO_DIALTONE;
+    return MM_CONNECTION_ERROR_NO_CARRIER;
+}
+
 GError *
 mm_connection_error_for_code (MMConnectionError code,
                               gpointer          log_object)

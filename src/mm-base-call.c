@@ -90,6 +90,7 @@ struct _MMBaseCallPrivate {
      * 'terminated' is coming asynchronously (e.g. via in-call state
      * update notifications) */
     GCancellable *start_cancellable;
+    MMConnectionError start_error;
 
     /* DTMF support */
     GQueue *dtmf_queue;
@@ -194,16 +195,42 @@ handle_start_context_free (HandleStartContext *ctx)
     g_free (ctx);
 }
 
+gboolean
+mm_base_call_report_dial_error (MMBaseCall        *self,
+                                MMConnectionError  code)
+{
+    if (!self->priv->start_cancellable ||
+        mm_base_call_get_state (self) != MM_CALL_STATE_DIALING ||
+        mm_base_call_get_multiparty (self))
+        return FALSE;
+
+    /* Termination cancels Start. Preserve the actual result even when
+     * the indication handler runs before the command parser. */
+    self->priv->start_error = code;
+    mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED,
+                               code == MM_CONNECTION_ERROR_NO_DIALTONE ?
+                                   MM_CALL_STATE_REASON_ERROR : MM_CALL_STATE_REASON_REFUSED_OR_BUSY);
+    return TRUE;
+}
+
 static void
 handle_start_ready (MMBaseCall         *self,
                     GAsyncResult       *res,
                     HandleStartContext *ctx)
 {
     GError *error = NULL;
+    gboolean started;
 
     g_clear_object (&ctx->self->priv->start_cancellable);
 
-    if (!mm_base_call_get_ops (self)->start_finish (self, res, &error)) {
+    started = mm_base_call_get_ops (self)->start_finish (self, res, &error);
+    if (self->priv->start_error != MM_CONNECTION_ERROR_UNKNOWN) {
+        g_clear_error (&error);
+        error = mm_connection_error_for_code (self->priv->start_error, self);
+        self->priv->start_error = MM_CONNECTION_ERROR_UNKNOWN;
+        started = FALSE;
+    }
+    if (!started) {
         mm_obj_warn (self, "couldn't start call: %s", error->message);
 
         /* When cancelled via the start cancellable, it's because we got an early in-call error

@@ -8389,8 +8389,10 @@ in_call_event_received (MMPortSerialAt   *port,
                         GMatchInfo       *info,
                         MMBroadbandModem *self)
 {
+    g_autoptr(MMCallList) list = NULL;
+    g_autofree gchar *str = NULL;
+    MMBaseCall *call;
     MMCallInfo  call_info;
-    gchar      *str;
 
     call_info.index     = 0;
     call_info.direction = MM_CALL_DIRECTION_UNKNOWN;
@@ -8399,7 +8401,11 @@ in_call_event_received (MMPortSerialAt   *port,
 
     str = g_match_info_fetch (info, 1);
     mm_obj_dbg (self, "call terminated: %s", str);
-    g_free (str);
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+    call = list ? mm_call_list_peek_single_modem_call (list) : NULL;
+    if (call && mm_base_call_report_dial_error (call, mm_connection_error_from_result (str)))
+        return;
 
     mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (self), &call_info);
 }

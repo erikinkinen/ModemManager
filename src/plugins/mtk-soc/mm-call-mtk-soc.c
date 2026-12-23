@@ -37,37 +37,16 @@ typedef MMCallAtClass MMCallMtkSocClass;
 
 G_DEFINE_TYPE (MMCallMtkSoc, mm_call_mtk_soc, MM_TYPE_CALL_AT)
 
-typedef struct {
-    MMBaseCall *target;
-    gboolean    found;
-    gboolean    other;
-} SingleCallCheck;
-
-static void
-count_other (MMBaseCall *call, gpointer data)
-{
-    SingleCallCheck *check = data;
-
-    if (call == check->target)
-        check->found = TRUE;
-    else if (mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED)
-        check->other = TRUE;
-}
-
 /* Never apply a group release command to an unrelated held/waiting call. */
 static gboolean
 single_call (MMBaseModem *modem, MMBaseCall *self)
 {
     g_autoptr(MMCallList) list = NULL;
-    SingleCallCheck check = { .target = self };
 
     if (!modem || g_cancellable_is_cancelled (mm_base_modem_peek_cancellable (modem)))
         return FALSE;
     g_object_get (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
-    if (!list)
-        return FALSE;
-    mm_call_list_foreach_modem (list, count_other, &check);
-    return check.found && !check.other;
+    return list && mm_call_list_peek_single_modem_call (list) == self;
 }
 
 /* Only one outgoing voice call can be attributed to this dial attempt.

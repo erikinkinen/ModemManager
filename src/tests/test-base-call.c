@@ -664,6 +664,53 @@ call_method (TestFixture *tf, MMBaseCall *call, const gchar *method, GVariant *a
 }
 
 static void
+test_dial_result (TestFixture *tf, gconstpointer unused)
+{
+    static const MMConnectionError results[] = {
+        MM_CONNECTION_ERROR_BUSY,
+        MM_CONNECTION_ERROR_NO_ANSWER,
+        MM_CONNECTION_ERROR_NO_CARRIER,
+        MM_CONNECTION_ERROR_NO_DIALTONE,
+    };
+    MMCallList *list = mm_fake_modem_get_call_list (tf->modem);
+    guint i;
+
+    g_object_set (tf->modem,
+                  "g-object-path", mm_fake_modem_get_path (tf->modem),
+                  MM_IFACE_MODEM_STATE, MM_MODEM_STATE_REGISTERED,
+                  NULL);
+    for (i = 0; i < G_N_ELEMENTS (results); i++) {
+        g_autoptr(GAsyncResult) result = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GVariant) reply = NULL;
+        MMBaseCall *call;
+
+        call = create_call (tf, TEST_NUMBER, "modem");
+        g_assert_true (mm_call_list_peek_single_modem_call (list) == call);
+        g_assert_false (mm_base_call_report_dial_error (call, results[i]));
+        g_dbus_connection_call (tf->connection, MM_DBUS_SERVICE, mm_base_call_get_path (call),
+                                CALL_IFACE, "Start", NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
+                                2000, NULL, (GAsyncReadyCallback) rpc_ready, &result);
+        /* Simulate a final indication before the pending Start callback. */
+        WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_DIALING);
+        g_assert_true (mm_base_call_report_dial_error (call, results[i]));
+        WAIT_FOR (result != NULL);
+        reply = g_dbus_connection_call_finish (tf->connection, result, &error);
+        g_assert_null (reply);
+        g_assert_error (error, MM_CONNECTION_ERROR, (gint) results[i]);
+        g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_TERMINATED);
+        g_assert_cmpint (mm_gdbus_call_get_state_reason (MM_GDBUS_CALL (call)), ==,
+                         results[i] == MM_CONNECTION_ERROR_NO_DIALTONE ?
+                             MM_CALL_STATE_REASON_ERROR : MM_CALL_STATE_REASON_REFUSED_OR_BUSY);
+        g_assert_null (mm_call_list_peek_single_modem_call (list));
+    }
+
+    create_call (tf, TEST_NUMBER, "modem");
+    create_call (tf, TEST_NUMBER, "modem");
+    g_assert_null (mm_call_list_peek_single_modem_call (list));
+}
+
+static void
 test_ims_provider (TestFixture *tf,
                    gconstpointer unused)
 {
@@ -1033,6 +1080,7 @@ int main (int argc, char **argv)
     mm_context_init (G_N_ELEMENTS (test_args), (gchar **) test_args);
 
     g_test_add_func ("/MM/Call/AT/end-handler", test_call_end_handler);
+    TCASE ("/MM/Call/AT/dial-result", NULL, test_dial_result);
     TCASE ("/MM/Call/IMS/provider", NULL, test_ims_provider);
     TCASE ("/MM/Call/IMS/early-hangup", NULL, test_ims_early_hangup);
     for (i = 0; i < G_N_ELEMENTS (tests); i++) {

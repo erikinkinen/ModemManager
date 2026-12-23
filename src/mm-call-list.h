@@ -58,6 +58,7 @@ MMCallList *mm_call_list_new (void);
 
 GStrv mm_call_list_get_paths (MMCallList *self);
 guint mm_call_list_get_count (MMCallList *self);
+MMBaseCall *mm_call_list_peek_single_modem_call (MMCallList *self);
 
 gboolean mm_call_list_has_ongoing_calls (MMCallList *self,
                                          gboolean    ip_only);

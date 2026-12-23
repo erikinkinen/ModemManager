@@ -368,25 +368,9 @@ mm_serial_parser_v1_parse (gpointer   data,
                                 response->str, response->len,
                                 0, 0, &match_info, NULL);
     if (found) {
-        MMConnectionError code;
-
         str = g_match_info_fetch (match_info, 1);
         g_assert (str);
-
-        if (!strcmp (str, "NO CARRIER"))
-            code = MM_CONNECTION_ERROR_NO_CARRIER;
-        else if (!strcmp (str, "BUSY"))
-            code = MM_CONNECTION_ERROR_BUSY;
-        else if (!strcmp (str, "NO ANSWER"))
-            code = MM_CONNECTION_ERROR_NO_ANSWER;
-        else if (!strcmp (str, "NO DIALTONE"))
-            code = MM_CONNECTION_ERROR_NO_DIALTONE;
-        else {
-            /* uhm... make something up (yes, ok, lie!). */
-            code = MM_CONNECTION_ERROR_NO_CARRIER;
-        }
-
-        local_error = mm_connection_error_for_code (code, log_object);
+        local_error = mm_connection_error_for_code (mm_connection_error_from_result (str), log_object);
         goto done;
     }
     g_clear_pointer (&match_info, g_match_info_free);

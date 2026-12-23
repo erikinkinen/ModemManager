@@ -23,6 +23,7 @@
 #include <ModemManager.h>
 #include <libmm-glib.h>
 
+MMConnectionError mm_connection_error_from_result (const gchar *result);
 GError *mm_connection_error_for_code         (MMConnectionError       code,  gpointer log_object);
 GError *mm_mobile_equipment_error_for_code   (MMMobileEquipmentError  code,  gpointer log_object);
 GError *mm_mobile_equipment_error_for_string (const gchar            *str,   gpointer log_object);

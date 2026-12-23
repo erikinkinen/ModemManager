@@ -79,6 +79,26 @@ mm_call_list_get_count (MMCallList *self)
     return g_list_length (self->priv->list);
 }
 
+/* An unindexed notification cannot be attributed if more than one
+ * non-terminated modem call is present. Ignore host-side IP calls. */
+MMBaseCall *
+mm_call_list_peek_single_modem_call (MMCallList *self)
+{
+    MMBaseCall *single = NULL;
+    GList *l;
+
+    for (l = self->priv->list; l; l = g_list_next (l)) {
+        MMBaseCall *call = MM_BASE_CALL (l->data);
+
+        if (mm_base_call_is_ip (call) || mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED)
+            continue;
+        if (single)
+            return NULL;
+        single = call;
+    }
+    return single;
+}
+
 gboolean
 mm_call_list_has_ongoing_calls (MMCallList *self,
                                 gboolean    ip_only)
