@@ -326,7 +326,7 @@ void
 mm_fake_call_enable_dtmf_stop (MMFakeCall *self,
                                gboolean    enable)
 {
-    MMBaseCallClass *base_call_class = MM_BASE_CALL_GET_CLASS (self);
+    MMBaseCallOps *base_call_class = &MM_BASE_CALL_GET_CLASS (self)->ops;
 
     base_call_class->stop_dtmf        = enable ? call_stop_dtmf : NULL;
     base_call_class->stop_dtmf_finish = enable ? call_stop_dtmf_finish : NULL;
@@ -389,7 +389,7 @@ static void
 mm_fake_call_class_init (MMFakeCallClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS (klass);
-    MMBaseCallClass *base_call_class = MM_BASE_CALL_CLASS (klass);
+    MMBaseCallOps *base_call_class = &MM_BASE_CALL_CLASS (klass)->ops;
 
     g_type_class_add_private (object_class, sizeof (MMFakeCallPrivate));
 

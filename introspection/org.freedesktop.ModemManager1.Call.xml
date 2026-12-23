@@ -251,5 +251,17 @@
         Since: 1.26
     -->
     <property name="DtmfToneDuration" type="u" access="read" />
+    <!--
+        AudioPath:
+
+        The current audio path, available from call creation. "modem" uses
+        the modem's voice channel. "ip" uses media handled by the external
+        IMS provider and must not enable the modem's audio channel.
+        If the provider becomes unavailable before Start, the path may
+        change from "ip" to "modem" before dialing begins.
+
+        This property is experimental.
+    -->
+    <property name="AudioPath" type="s" access="read" />
   </interface>
 </node>

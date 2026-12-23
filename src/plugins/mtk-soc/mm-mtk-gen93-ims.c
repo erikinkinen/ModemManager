@@ -30,6 +30,8 @@
 #include "mm-mtk-soc-voice.h"
 #include "mm-base-modem-at.h"
 #include "mm-broadband-bearer.h"
+#include "mm-call-list.h"
+#include "mm-iface-modem-voice.h"
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-modem-helpers.h"
@@ -630,11 +632,22 @@ ims_control_poll (gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* +CLCC misses both an offered call before ATA and calls carried by
+ * a host IMS provider. Keep the existing modem-side check as well. */
+static gboolean
+has_calls (MMBaseModem *modem)
+{
+    g_autoptr(MMCallList) list = NULL;
+
+    g_object_get (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+    return list && mm_call_list_has_ongoing_calls (list, FALSE);
+}
+
 static gboolean
 ims_control_allowed (ImsOperation *op)
 {
     return !op->rejected && !op->notified && op->transaction == G_MAXUINT &&
-           !op->requested && ims_network_allowed (op->modem, op->allow_roaming);
+           !op->requested && ims_network_allowed (op->modem, op->allow_roaming) && !has_calls (op->modem);
 }
 
 static gboolean
@@ -763,7 +776,7 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
             break;
         case CHECK_CALLS:
         case REQUEST_CALLS:
-            if (!str || *str)
+            if (!str || *str || has_calls (op->modem))
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                    "Cannot start IMS during a call");
             if (op->step == CHECK_CALLS)

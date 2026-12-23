@@ -60,7 +60,7 @@ exe = executable(
   sources: [ 'test-base-call.c', 'fake-modem.c', 'fake-call.c' ],
   include_directories: top_inc,
   dependencies: libmmbase_dep,
-  c_args: c_args,
+  c_args: c_args + ['-DIMS_PROVIDER_XML="@0@"'.format(meson.project_source_root() / 'introspection/org.freedesktop.ModemManager1.IMSProvider.xml')],
 )
 
 test('test-base-call', exe, suite: 'daemon', env: test_env)

@@ -53,7 +53,7 @@ single_call (MMBaseModem *modem, MMBaseCall *self)
     g_object_get (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
     if (!list)
         return FALSE;
-    mm_call_list_foreach (list, count_other, &check);
+    mm_call_list_foreach_modem (list, count_other, &check);
     return !check.other;
 }
 
@@ -327,7 +327,7 @@ mm_call_mtk_soc_init (MMCallMtkSoc *self)
 static void
 mm_call_mtk_soc_class_init (MMCallMtkSocClass *klass)
 {
-    MMBaseCallClass *base = MM_BASE_CALL_CLASS (klass);
+    MMBaseCallOps *base = &MM_BASE_CALL_CLASS (klass)->ops;
 
     base->unlisted_ringing = TRUE;
     base->start = start_call;

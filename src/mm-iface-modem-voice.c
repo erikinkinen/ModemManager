@@ -21,6 +21,7 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-voice.h"
 #include "mm-call-list.h"
+#include "mm-ims-provider.h"
 #include "mm-error-helpers.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
@@ -32,6 +33,10 @@ static GQuark call_list_polling_context_quark;
 static GQuark in_call_event_context_quark;
 
 G_DEFINE_INTERFACE (MMIfaceModemVoice, mm_iface_modem_voice, MM_TYPE_IFACE_MODEM)
+
+/* new calls will inherit audio settings if the modem is already in-call state */
+static void update_audio_settings_in_call (MMIfaceModemVoice *self,
+                                           MMBaseCall        *call);
 
 static void setup_call_list_polling (MMCallList        *call_list,
                                      const gchar       *call_path_added,
@@ -143,16 +148,17 @@ mm_iface_modem_voice_authorize_outgoing_call (MMIfaceModemVoice  *self,
         g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_UNAUTHORIZED,
                      "only emergency calls allowed");
 
+    /* Registration may have been lost between CreateCall and Start.
+     * This is the last safe point for native fallback, before Dial. */
+    if (call_allowed && mm_base_call_is_ip (call) && !mm_ims_provider_select (self, call))
+        update_audio_settings_in_call (self, call);
+
     g_clear_object (&skeleton);
     g_clear_object (&sim);
     return call_allowed;
 }
 
 /*****************************************************************************/
-
-/* new calls will inherit audio settings if the modem is already in-call state */
-static void update_audio_settings_in_call (MMIfaceModemVoice *self,
-                                           MMBaseCall        *call);
 
 static MMBaseCall *
 create_incoming_call (MMIfaceModemVoice *self,
@@ -189,7 +195,8 @@ create_outgoing_call_from_properties (MMIfaceModemVoice  *self,
                                                                MM_CALL_DIRECTION_OUTGOING,
                                                                number,
                                                                dtmf_tone_duration);
-    update_audio_settings_in_call (self, call);
+    if (!mm_ims_provider_select (self, call))
+        update_audio_settings_in_call (self, call);
     return call;
 }
 
@@ -351,7 +358,7 @@ mm_iface_modem_voice_report_call (MMIfaceModemVoice *self,
     /* Iterate over all known calls and try to match a known one */
     ctx.self = self;
     ctx.call_info = call_info;
-    mm_call_list_foreach (list, (MMCallListForeachFunc)report_call_foreach, &ctx);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)report_call_foreach, &ctx);
 
     /* If call info matched with an existing one, the context call info would have been reseted */
     if (!ctx.call_info)
@@ -436,7 +443,7 @@ report_all_calls_foreach (MMBaseCall                   *call,
      * unsolicited RING/CLIP timer owns the pending call. An empty poll
      * must neither remove it nor renew the timer. */
     if (state == MM_CALL_STATE_RINGING_IN && !mm_base_call_get_index (call) &&
-        MM_BASE_CALL_GET_CLASS (call)->unlisted_ringing)
+        mm_base_call_get_ops (call)->unlisted_ringing)
         return;
 
     /* not found in list! this call is now terminated */
@@ -487,7 +494,7 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
      * Whenever a known call is updated, it will be removed from the call info list */
     ctx.self = self;
     ctx.call_info_list = g_list_copy (call_info_list);
-    mm_call_list_foreach (list, (MMCallListForeachFunc)report_all_calls_foreach, &ctx);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)report_all_calls_foreach, &ctx);
 
     /* Once processed, the call info list will have all calls that were unknown to
      * us, i.e. the new calls to create. We really only expect new incoming calls, so
@@ -581,7 +588,7 @@ mm_iface_modem_voice_received_dtmf (MMIfaceModemVoice *self,
         return;
     }
 
-    mm_call_list_foreach (list, (MMCallListForeachFunc)received_dtmf_foreach, &ctx);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)received_dtmf_foreach, &ctx);
     g_object_unref (list);
 }
 
@@ -592,16 +599,75 @@ typedef struct {
     GDBusMethodInvocation *invocation;
     MMIfaceModemVoice *self;
     gchar *path;
+    MMCallList *list;
+    MMBaseCall *pending;
+    gulong signal_id;
+    guint source_id;
 } HandleDeleteContext;
 
 static void
 handle_delete_context_free (HandleDeleteContext *ctx)
 {
+    if (ctx->signal_id)
+        g_signal_handler_disconnect (ctx->pending, ctx->signal_id);
+    g_clear_handle_id (&ctx->source_id, g_source_remove);
+    g_clear_object (&ctx->pending);
+    g_clear_object (&ctx->list);
     g_object_unref (ctx->skeleton);
     g_object_unref (ctx->invocation);
     g_object_unref (ctx->self);
     g_free (ctx->path);
     g_free (ctx);
+}
+
+static gboolean
+delete_call (HandleDeleteContext *ctx)
+{
+    GError *error = NULL;
+
+    ctx->source_id = 0;
+    if (ctx->pending && mm_base_call_get_state (ctx->pending) != MM_CALL_STATE_TERMINATED)
+        mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                        "Provider did not confirm hangup");
+    else if (!mm_call_list_delete_call (ctx->list, ctx->path, &error))
+        mm_dbus_method_invocation_take_error (ctx->invocation, error);
+    else
+        mm_gdbus_modem_voice_complete_delete_call (ctx->skeleton, ctx->invocation);
+    handle_delete_context_free (ctx);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+delete_state_changed (MMBaseCall          *call,
+                      GParamSpec          *pspec,
+                      HandleDeleteContext *ctx)
+{
+    if (mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED) {
+        /* Do not mutate the list while applying the provider snapshot. */
+        g_clear_handle_id (&ctx->source_id, g_source_remove);
+        ctx->source_id = g_idle_add ((GSourceFunc) delete_call, ctx);
+    }
+}
+
+static void
+delete_hangup_ready (MMBaseCall          *call,
+                     GAsyncResult        *res,
+                     HandleDeleteContext *ctx)
+{
+    GError *error = NULL;
+
+    if (!mm_base_call_get_ops (call)->hangup_finish (call, res, &error)) {
+        mm_dbus_method_invocation_take_error (ctx->invocation, error);
+        handle_delete_context_free (ctx);
+        return;
+    }
+    if (mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED) {
+        delete_call (ctx);
+        return;
+    }
+    /* HangUp acknowledges queueing. Keep the call visible until released. */
+    ctx->signal_id = g_signal_connect (call, "notify::state", G_CALLBACK (delete_state_changed), ctx);
+    ctx->source_id = g_timeout_add_seconds (5, (GSourceFunc) delete_call, ctx);
 }
 
 static void
@@ -610,7 +676,7 @@ handle_delete_auth_ready (MMIfaceAuth *auth,
                           HandleDeleteContext *ctx)
 {
     MMIfaceModemVoice *self = MM_IFACE_MODEM_VOICE (auth);
-    MMCallList *list = NULL;
+    MMBaseCall *call;
     GError *error = NULL;
 
     if (!mm_iface_auth_authorize_finish (auth, res, &error)) {
@@ -619,10 +685,8 @@ handle_delete_auth_ready (MMIfaceAuth *auth,
         return;
     }
 
-    g_object_get (self,
-                  MM_IFACE_MODEM_VOICE_CALL_LIST, &list,
-                  NULL);
-    if (!list) {
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &ctx->list, NULL);
+    if (!ctx->list) {
         mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                         "Cannot delete call: missing call list");
         handle_delete_context_free (ctx);
@@ -630,13 +694,15 @@ handle_delete_auth_ready (MMIfaceAuth *auth,
     }
 
     mm_obj_info (self, "processing user request to delete voice call '%s'...", ctx->path);
-    if (!mm_call_list_delete_call (list, ctx->path, &error))
-        mm_dbus_method_invocation_take_error (ctx->invocation, error);
-    else
-        mm_gdbus_modem_voice_complete_delete_call (ctx->skeleton, ctx->invocation);
-
-    handle_delete_context_free (ctx);
-    g_object_unref (list);
+    call = mm_call_list_get_call (ctx->list, ctx->path);
+    if (call && mm_base_call_is_ip (call) &&
+        mm_base_call_get_state (call) != MM_CALL_STATE_UNKNOWN &&
+        mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED) {
+        ctx->pending = g_object_ref (call);
+        mm_base_call_get_ops (call)->hangup (call, (GAsyncReadyCallback) delete_hangup_ready, ctx);
+        return;
+    }
+    delete_call (ctx);
 }
 
 static gboolean
@@ -647,7 +713,7 @@ handle_delete (MmGdbusModemVoice *skeleton,
 {
     HandleDeleteContext *ctx;
 
-    ctx = g_new (HandleDeleteContext, 1);
+    ctx = g_new0 (HandleDeleteContext, 1);
     ctx->skeleton = g_object_ref (skeleton);
     ctx->invocation = g_object_ref (invocation);
     ctx->self = g_object_ref (self);
@@ -865,6 +931,19 @@ prepare_hold_and_accept_foreach (MMBaseCall                 *call,
     }
 }
 
+/* A native group command cannot act on an IP call and could release a
+ * different modem call. Reject these operations in mixed call lists. */
+static gboolean
+can_use_modem_group_command (MMCallList            *list,
+                             GDBusMethodInvocation *invocation)
+{
+    if (!mm_call_list_has_ongoing_calls (list, TRUE))
+        return TRUE;
+    mm_dbus_method_invocation_return_error_literal (invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                                    "Group operation unsupported with IMS calls");
+    return FALSE;
+}
+
 static void
 handle_hold_and_accept_auth_ready (MMIfaceAuth                *auth,
                                    GAsyncResult               *res,
@@ -897,7 +976,12 @@ handle_hold_and_accept_auth_ready (MMIfaceAuth                *auth,
         handle_hold_and_accept_context_free (ctx);
         return;
     }
-    mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_hold_and_accept_foreach, ctx);
+    if (!can_use_modem_group_command (list, ctx->invocation)) {
+        g_object_unref (list);
+        handle_hold_and_accept_context_free (ctx);
+        return;
+    }
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)prepare_hold_and_accept_foreach, ctx);
     g_object_unref (list);
 
     mm_obj_info (self, "processing user request to hold and accept voice call...");
@@ -1029,7 +1113,12 @@ handle_hangup_and_accept_auth_ready (MMIfaceAuth                  *auth,
         handle_hangup_and_accept_context_free (ctx);
         return;
     }
-    mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_hangup_and_accept_foreach, ctx);
+    if (!can_use_modem_group_command (list, ctx->invocation)) {
+        g_object_unref (list);
+        handle_hangup_and_accept_context_free (ctx);
+        return;
+    }
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)prepare_hangup_and_accept_foreach, ctx);
     g_object_unref (list);
 
     mm_obj_info (self, "processing user request to hangup and accept voice call...");
@@ -1066,16 +1155,50 @@ typedef struct {
     GDBusMethodInvocation *invocation;
     MMIfaceModemVoice     *self;
     GList                 *calls;
+    GList                 *ims_calls;
+    guint                  pending;
+    GError                *error;
 } HandleHangupAllContext;
 
 static void
 handle_hangup_all_context_free (HandleHangupAllContext *ctx)
 {
+    g_list_free_full (ctx->ims_calls, g_object_unref);
+    g_clear_error (&ctx->error);
     g_list_free_full (ctx->calls, g_object_unref);
     g_object_unref (ctx->skeleton);
     g_object_unref (ctx->invocation);
     g_object_unref (ctx->self);
     g_slice_free (HandleHangupAllContext, ctx);
+}
+
+static void
+hangup_all_done (HandleHangupAllContext *ctx,
+                 GError                 *error)
+{
+    if (!ctx->error)
+        ctx->error = error;
+    else
+        g_clear_error (&error);
+    if (--ctx->pending)
+        return;
+
+    if (ctx->error)
+        mm_dbus_method_invocation_take_error (ctx->invocation, g_steal_pointer (&ctx->error));
+    else
+        mm_gdbus_modem_voice_complete_hangup_all (ctx->skeleton, ctx->invocation);
+    handle_hangup_all_context_free (ctx);
+}
+
+static void
+hangup_ims_ready (MMBaseCall             *call,
+                  GAsyncResult           *res,
+                  HandleHangupAllContext *ctx)
+{
+    GError *error = NULL;
+
+    mm_base_call_get_ops (call)->hangup_finish (call, res, &error);
+    hangup_all_done (ctx, error);
 }
 
 static void
@@ -1086,17 +1209,11 @@ hangup_all_ready (MMIfaceModemVoice      *self,
     GError *error = NULL;
     GList  *l;
 
-    if (!MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all_finish (self, res, &error)) {
-        mm_dbus_method_invocation_take_error (ctx->invocation, error);
-        handle_hangup_all_context_free (ctx);
-        return;
+    if (MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all_finish (self, res, &error)) {
+        for (l = ctx->calls; l; l = g_list_next (l))
+            mm_base_call_change_state (MM_BASE_CALL (l->data), MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
     }
-
-    for (l = ctx->calls; l; l = g_list_next (l))
-        mm_base_call_change_state (MM_BASE_CALL (l->data), MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
-
-    mm_gdbus_modem_voice_complete_hangup_all (ctx->skeleton, ctx->invocation);
-    handle_hangup_all_context_free (ctx);
+    hangup_all_done (ctx, error);
 }
 
 static void
@@ -1128,7 +1245,10 @@ prepare_hangup_all_foreach (MMBaseCall             *call,
     case MM_CALL_STATE_RINGING_OUT:
     case MM_CALL_STATE_RINGING_IN:
     case MM_CALL_STATE_ACTIVE:
-        ctx->calls = g_list_append (ctx->calls, g_object_ref (call));
+        if (mm_base_call_is_ip (call))
+            ctx->ims_calls = g_list_prepend (ctx->ims_calls, g_object_ref (call));
+        else
+            ctx->calls = g_list_append (ctx->calls, g_object_ref (call));
         break;
     case MM_CALL_STATE_WAITING:
     case MM_CALL_STATE_HELD:
@@ -1147,17 +1267,11 @@ handle_hangup_all_auth_ready (MMIfaceAuth            *auth,
     MMIfaceModemVoice *self = MM_IFACE_MODEM_VOICE (auth);
     GError     *error = NULL;
     MMCallList *list = NULL;
+    GList *l;
+    gboolean need_modem;
 
     if (!mm_iface_auth_authorize_finish (auth, res, &error)) {
         mm_dbus_method_invocation_take_error (ctx->invocation, error);
-        handle_hangup_all_context_free (ctx);
-        return;
-    }
-
-    if (!MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all ||
-        !MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all_finish) {
-        mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                                        "Cannot hangup all: unsupported");
         handle_hangup_all_context_free (ctx);
         return;
     }
@@ -1175,10 +1289,22 @@ handle_hangup_all_auth_ready (MMIfaceAuth            *auth,
     g_object_unref (list);
 
     mm_obj_info (self, "processing user request to hangup all voice calls...");
-    MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all (
-        MM_IFACE_MODEM_VOICE (self),
-        (GAsyncReadyCallback)hangup_all_ready,
-        ctx);
+    /* Preserve the native operation with no known calls. When all calls
+     * are IP calls there is no reason to send a modem release command. */
+    need_modem = ctx->calls || !ctx->ims_calls;
+    ctx->pending = g_list_length (ctx->ims_calls) + need_modem;
+    for (l = ctx->ims_calls; l; l = g_list_next (l))
+        mm_base_call_get_ops (l->data)->hangup (l->data, (GAsyncReadyCallback) hangup_ims_ready, ctx);
+
+    if (need_modem) {
+        if (!MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all ||
+            !MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all_finish)
+            hangup_all_done (ctx, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                                       "Cannot hangup all: unsupported"));
+        else
+            MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hangup_all (
+                self, (GAsyncReadyCallback) hangup_all_ready, ctx);
+    }
 }
 
 static gboolean
@@ -1293,7 +1419,12 @@ handle_transfer_auth_ready (MMIfaceAuth           *auth,
         handle_transfer_context_free (ctx);
         return;
     }
-    mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_transfer_foreach, ctx);
+    if (!can_use_modem_group_command (list, ctx->invocation)) {
+        g_object_unref (list);
+        handle_transfer_context_free (ctx);
+        return;
+    }
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)prepare_transfer_foreach, ctx);
     g_object_unref (list);
 
     mm_obj_info (self, "processing user request to transfer voice call...");
@@ -1639,7 +1770,7 @@ mm_iface_modem_voice_leave_multiparty (MMIfaceModemVoice   *self,
     ctx->call = g_object_ref (call);
     g_task_set_task_data (task, ctx, (GDestroyNotify) leave_multiparty_context_free);
 
-    mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_leave_multiparty_foreach, ctx);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)prepare_leave_multiparty_foreach, ctx);
     g_object_unref (list);
 
     MM_IFACE_MODEM_VOICE_GET_IFACE (self)->leave_multiparty (
@@ -1777,7 +1908,7 @@ mm_iface_modem_voice_join_multiparty (MMIfaceModemVoice   *self,
     ctx->call = g_object_ref (call);
     g_task_set_task_data (task, ctx, (GDestroyNotify) join_multiparty_context_free);
 
-    mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_join_multiparty_foreach, ctx);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)prepare_join_multiparty_foreach, ctx);
     g_object_unref (list);
 
     /* our logic makes sure that we would be adding the incoming call into the multiparty call */
@@ -2185,7 +2316,7 @@ update_audio_settings_in_ongoing_calls (MMIfaceModemVoice *self)
         return;
     }
 
-    mm_call_list_foreach (list, (MMCallListForeachFunc) call_list_foreach_audio_settings, ctx);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc) call_list_foreach_audio_settings, ctx);
     g_clear_object (&list);
 }
 
@@ -2289,7 +2420,7 @@ call_list_check_in_call_events (MMIfaceModemVoice *self)
         goto out;
     }
 
-    mm_call_list_foreach (list, (MMCallListForeachFunc) call_list_foreach_count_in_call, &n_calls_in_call);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc) call_list_foreach_count_in_call, &n_calls_in_call);
 
     /* Need to setup in-call events? */
     if (n_calls_in_call > 0 && !ctx->in_call_state) {
@@ -2491,7 +2622,7 @@ call_list_poll (MMIfaceModemVoice *self)
         goto out;
     }
 
-    mm_call_list_foreach (list, (MMCallListForeachFunc) call_list_foreach_count_establishing, &n_calls_establishing);
+    mm_call_list_foreach_modem (list, (MMCallListForeachFunc) call_list_foreach_count_establishing, &n_calls_establishing);
 
     /* If there is at least ONE call being established, we need the call list */
     if (n_calls_establishing > 0) {
@@ -3037,6 +3168,8 @@ interface_initialization_step (GTask *task)
                                      ctx->skeleton,
                                      0);
 
+            mm_ims_provider_watch (self);
+
             /* Setup monitoring for in-call event handling */
             g_signal_connect (list,
                               MM_CALL_ADDED,
@@ -3164,6 +3297,8 @@ mm_iface_modem_voice_initialize (MMIfaceModemVoice *self,
 void
 mm_iface_modem_voice_shutdown (MMIfaceModemVoice *self)
 {
+    mm_ims_provider_unwatch (self);
+
     /* Unexport DBus interface and remove the skeleton */
     mm_gdbus_object_skeleton_set_modem_voice (MM_GDBUS_OBJECT_SKELETON (self), NULL);
     g_object_set (self,

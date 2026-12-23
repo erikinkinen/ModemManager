@@ -59,6 +59,9 @@ MMCallList *mm_call_list_new (void);
 GStrv mm_call_list_get_paths (MMCallList *self);
 guint mm_call_list_get_count (MMCallList *self);
 
+gboolean mm_call_list_has_ongoing_calls (MMCallList *self,
+                                         gboolean    ip_only);
+
 void mm_call_list_add_call  (MMCallList *self,
                              MMBaseCall *call);
 
@@ -80,5 +83,9 @@ typedef void (* MMCallListForeachFunc) (MMBaseCall            *call,
 void            mm_call_list_foreach   (MMCallList            *self,
                                         MMCallListForeachFunc  callback,
                                         gpointer               user_data);
+
+void mm_call_list_foreach_modem (MMCallList            *self,
+                                 MMCallListForeachFunc  callback,
+                                 gpointer               user_data);
 
 #endif /* MM_CALL_LIST_H */

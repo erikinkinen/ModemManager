@@ -72,6 +72,7 @@ struct _MMBaseCallPrivate {
     MMIfaceModemVoice *iface;
     /* The path where the call object is exported */
     gchar *path;
+    const MMBaseCallOps *ip_ops;
     /* Features */
     gboolean skip_incoming_timeout;
     gboolean supports_dialing_to_ringing;
@@ -93,6 +94,27 @@ struct _MMBaseCallPrivate {
     /* DTMF support */
     GQueue *dtmf_queue;
 };
+
+const MMBaseCallOps *
+mm_base_call_get_ops (MMBaseCall *self)
+{
+    return self->priv->ip_ops ? self->priv->ip_ops : &MM_BASE_CALL_GET_CLASS (self)->ops;
+}
+
+void
+mm_base_call_set_ip_ops (MMBaseCall          *self,
+                         const MMBaseCallOps *ops)
+{
+    g_return_if_fail (mm_base_call_get_state (self) == MM_CALL_STATE_UNKNOWN);
+    self->priv->ip_ops = ops;
+    mm_gdbus_call_set_audio_path (MM_GDBUS_CALL (self), ops ? "ip" : "modem");
+}
+
+gboolean
+mm_base_call_is_ip (MMBaseCall *self)
+{
+    return self->priv->ip_ops != NULL;
+}
 
 /*****************************************************************************/
 /* Incoming calls are reported via RING URCs. If the caller stops the call
@@ -119,7 +141,7 @@ mm_base_call_incoming_refresh (MMBaseCall *self)
 {
     if (self->priv->skip_incoming_timeout)
         return;
-    if (MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing &&
+    if (mm_base_call_get_ops (self)->unlisted_ringing &&
         mm_base_call_get_state (self) != MM_CALL_STATE_RINGING_IN &&
         mm_base_call_get_state (self) != MM_CALL_STATE_WAITING)
         return;
@@ -175,7 +197,7 @@ handle_start_ready (MMBaseCall         *self,
 
     g_clear_object (&ctx->self->priv->start_cancellable);
 
-    if (!MM_BASE_CALL_GET_CLASS (self)->start_finish (self, res, &error)) {
+    if (!mm_base_call_get_ops (self)->start_finish (self, res, &error)) {
         mm_obj_warn (self, "couldn't start call: %s", error->message);
 
         /* When cancelled via the start cancellable, it's because we got an early in-call error
@@ -204,7 +226,7 @@ handle_start_ready (MMBaseCall         *self,
     mm_obj_msg (self, "call is started");
 
     /* If dialing to ringing supported, leave it dialing */
-    if (!ctx->self->priv->supports_dialing_to_ringing) {
+    if (!mm_base_call_is_ip (self) && !ctx->self->priv->supports_dialing_to_ringing) {
         /* If ringing to active supported, set it ringing */
         if (ctx->self->priv->supports_ringing_to_active)
             mm_base_call_change_state (ctx->self, MM_CALL_STATE_RINGING_OUT, MM_CALL_STATE_REASON_OUTGOING_STARTED);
@@ -252,8 +274,8 @@ handle_start_auth_ready (MMAuthProvider *authp,
     }
 
     /* Check if we do support doing it */
-    if (!MM_BASE_CALL_GET_CLASS (ctx->self)->start ||
-        !MM_BASE_CALL_GET_CLASS (ctx->self)->start_finish) {
+    if (!mm_base_call_get_ops (ctx->self)->start ||
+        !mm_base_call_get_ops (ctx->self)->start_finish) {
         mm_base_call_change_state (ctx->self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_UNKNOWN);
         mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                                         "Starting call is not supported by this modem");
@@ -267,10 +289,10 @@ handle_start_auth_ready (MMAuthProvider *authp,
     g_assert (!ctx->self->priv->start_cancellable);
     ctx->self->priv->start_cancellable = g_cancellable_new ();
 
-    MM_BASE_CALL_GET_CLASS (ctx->self)->start (ctx->self,
-                                               ctx->self->priv->start_cancellable,
-                                               (GAsyncReadyCallback)handle_start_ready,
-                                               ctx);
+    mm_base_call_get_ops (ctx->self)->start (ctx->self,
+                                            ctx->self->priv->start_cancellable,
+                                            (GAsyncReadyCallback)handle_start_ready,
+                                            ctx);
 }
 
 static gboolean
@@ -315,10 +337,11 @@ handle_accept_ready (MMBaseCall *self,
 {
     GError *error = NULL;
 
-    if (!MM_BASE_CALL_GET_CLASS (self)->accept_finish (self, res, &error)) {
+    if (!mm_base_call_get_ops (self)->accept_finish (self, res, &error)) {
         /* A failed command does not mean that an offered call ended.
          * Keep listening for rings or a network release on such ports. */
-        if (!MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing)
+        if (!mm_base_call_get_ops (self)->unlisted_ringing &&
+            !mm_base_call_is_ip (self))
             mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_ERROR);
         mm_dbus_method_invocation_take_error (ctx->invocation, error);
         handle_accept_context_free (ctx);
@@ -331,7 +354,8 @@ handle_accept_ready (MMBaseCall *self,
         g_source_remove (ctx->self->priv->incoming_timeout);
         ctx->self->priv->incoming_timeout = 0;
     }
-    mm_base_call_change_state (ctx->self, MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_ACCEPTED);
+    if (!mm_base_call_is_ip (self))
+        mm_base_call_change_state (ctx->self, MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_ACCEPTED);
     mm_gdbus_call_complete_accept (MM_GDBUS_CALL (ctx->self), ctx->invocation);
     handle_accept_context_free (ctx);
 }
@@ -361,8 +385,8 @@ handle_accept_auth_ready (MMAuthProvider *authp,
     }
 
     /* Check if we do support doing it */
-    if (!MM_BASE_CALL_GET_CLASS (ctx->self)->accept ||
-        !MM_BASE_CALL_GET_CLASS (ctx->self)->accept_finish) {
+    if (!mm_base_call_get_ops (ctx->self)->accept ||
+        !mm_base_call_get_ops (ctx->self)->accept_finish) {
         mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                                         "Accepting call is not supported by this modem");
         handle_accept_context_free (ctx);
@@ -371,9 +395,9 @@ handle_accept_auth_ready (MMAuthProvider *authp,
 
     mm_obj_info (ctx->self, "processing user request to accept voice call...");
 
-    MM_BASE_CALL_GET_CLASS (ctx->self)->accept (ctx->self,
-                                                (GAsyncReadyCallback)handle_accept_ready,
-                                                ctx);
+    mm_base_call_get_ops (ctx->self)->accept (ctx->self,
+                                             (GAsyncReadyCallback)handle_accept_ready,
+                                             ctx);
 }
 
 static gboolean
@@ -420,7 +444,7 @@ handle_deflect_ready (MMBaseCall           *self,
 {
     GError *error = NULL;
 
-    if (!MM_BASE_CALL_GET_CLASS (self)->deflect_finish (self, res, &error)) {
+    if (!mm_base_call_get_ops (self)->deflect_finish (self, res, &error)) {
         mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_ERROR);
         mm_dbus_method_invocation_take_error (ctx->invocation, error);
         handle_deflect_context_free (ctx);
@@ -465,8 +489,8 @@ handle_deflect_auth_ready (MMAuthProvider       *authp,
     }
 
     /* Check if we do support doing it */
-    if (!MM_BASE_CALL_GET_CLASS (ctx->self)->deflect ||
-        !MM_BASE_CALL_GET_CLASS (ctx->self)->deflect_finish) {
+    if (!mm_base_call_get_ops (ctx->self)->deflect ||
+        !mm_base_call_get_ops (ctx->self)->deflect_finish) {
         mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                                         "Deflecting call is not supported by this modem");
         handle_deflect_context_free (ctx);
@@ -474,10 +498,10 @@ handle_deflect_auth_ready (MMAuthProvider       *authp,
     }
 
     mm_obj_info (ctx->self, "processing user request to deflect voice call...");
-    MM_BASE_CALL_GET_CLASS (ctx->self)->deflect (ctx->self,
-                                                 ctx->number,
-                                                 (GAsyncReadyCallback)handle_deflect_ready,
-                                                 ctx);
+    mm_base_call_get_ops (ctx->self)->deflect (ctx->self,
+                                              ctx->number,
+                                              (GAsyncReadyCallback)handle_deflect_ready,
+                                              ctx);
 }
 
 static gboolean
@@ -671,12 +695,14 @@ handle_hangup_ready (MMBaseCall *self,
 {
     GError *error = NULL;
 
-    if (!MM_BASE_CALL_GET_CLASS (self)->hangup_finish (self, res, &error)) {
-        if (!MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing)
+    if (!mm_base_call_get_ops (self)->hangup_finish (self, res, &error)) {
+        if (!mm_base_call_get_ops (self)->unlisted_ringing &&
+            !mm_base_call_is_ip (self))
             mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
         mm_dbus_method_invocation_take_error (ctx->invocation, error);
     } else {
-        mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
+        if (!mm_base_call_is_ip (self))
+            mm_base_call_change_state (self, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
         /* note: timeouts are already removed when setting state as TERMINATED */
         mm_gdbus_call_complete_hangup (MM_GDBUS_CALL (ctx->self), ctx->invocation);
     }
@@ -709,8 +735,8 @@ handle_hangup_auth_ready (MMAuthProvider *authp,
     }
 
     /* Check if we do support doing it */
-    if (!MM_BASE_CALL_GET_CLASS (ctx->self)->hangup ||
-        !MM_BASE_CALL_GET_CLASS (ctx->self)->hangup_finish) {
+    if (!mm_base_call_get_ops (ctx->self)->hangup ||
+        !mm_base_call_get_ops (ctx->self)->hangup_finish) {
         mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                                         "Hanging up call is not supported by this modem");
         handle_hangup_context_free (ctx);
@@ -718,9 +744,9 @@ handle_hangup_auth_ready (MMAuthProvider *authp,
     }
 
     mm_obj_info (ctx->self, "processing user request to hangup voice call...");
-    MM_BASE_CALL_GET_CLASS (ctx->self)->hangup (ctx->self,
-                                                (GAsyncReadyCallback)handle_hangup_ready,
-                                                ctx);
+    mm_base_call_get_ops (ctx->self)->hangup (ctx->self,
+                                             (GAsyncReadyCallback)handle_hangup_ready,
+                                             ctx);
 }
 
 static gboolean
@@ -793,7 +819,7 @@ stop_dtmf_ignore_ready (MMBaseCall     *self,
                         gpointer        unused)
 {
     /* Ignore the result and error */
-    MM_BASE_CALL_GET_CLASS (self)->stop_dtmf_finish (self, res, NULL);
+    mm_base_call_get_ops (self)->stop_dtmf_finish (self, res, NULL);
 }
 
 static void
@@ -807,10 +833,10 @@ send_dtmf_task_cancel (GTask *task)
 
     send_dtmf_context_clear_timeout (ctx);
     if (ctx->step > DTMF_STEP_FIRST && ctx->step < DTMF_STEP_STOP) {
-        if (MM_BASE_CALL_GET_CLASS (self)->stop_dtmf) {
-            MM_BASE_CALL_GET_CLASS (self)->stop_dtmf (self,
-                                                      (GAsyncReadyCallback)stop_dtmf_ignore_ready,
-                                                      NULL);
+        if (mm_base_call_get_ops (self)->stop_dtmf) {
+            mm_base_call_get_ops (self)->stop_dtmf (self,
+                                                   (GAsyncReadyCallback)stop_dtmf_ignore_ready,
+                                                   NULL);
         }
     }
     g_assert (ctx->step != DTMF_STEP_LAST);
@@ -829,7 +855,7 @@ stop_dtmf_ready (MMBaseCall     *self,
 
     ctx = g_task_get_task_data (task);
 
-    success = MM_BASE_CALL_GET_CLASS (self)->stop_dtmf_finish (self, res, &error);
+    success = mm_base_call_get_ops (self)->stop_dtmf_finish (self, res, &error);
     if (ctx->step == DTMF_STEP_STOP) {
         if (!success) {
             g_propagate_error (&ctx->saved_error, error);
@@ -873,7 +899,7 @@ send_dtmf_ready (MMBaseCall   *self,
 
     ctx = g_task_get_task_data (task);
 
-    num_sent = MM_BASE_CALL_GET_CLASS (self)->send_dtmf_finish (self, res, &error);
+    num_sent = mm_base_call_get_ops (self)->send_dtmf_finish (self, res, &error);
     if (ctx->step == DTMF_STEP_START) {
         if (num_sent < 0) {
             g_propagate_error (&ctx->saved_error, error);
@@ -904,8 +930,8 @@ send_dtmf_task_step_next (GTask *task)
     ctx = g_task_get_task_data (task);
 
     is_pause = (ctx->cur_tone[0] == MM_CALL_DTMF_PAUSE_CHAR);
-    need_stop = MM_BASE_CALL_GET_CLASS (self)->stop_dtmf &&
-                MM_BASE_CALL_GET_CLASS (self)->stop_dtmf_finish;
+    need_stop = mm_base_call_get_ops (self)->stop_dtmf &&
+                mm_base_call_get_ops (self)->stop_dtmf_finish;
 
     switch (ctx->step) {
     case DTMF_STEP_FIRST:
@@ -913,10 +939,10 @@ send_dtmf_task_step_next (GTask *task)
         /* Fall through */
     case DTMF_STEP_START:
         if (!is_pause) {
-            MM_BASE_CALL_GET_CLASS (self)->send_dtmf (self,
-                                                      ctx->cur_tone,
-                                                      (GAsyncReadyCallback)send_dtmf_ready,
-                                                      g_object_ref (task));
+            mm_base_call_get_ops (self)->send_dtmf (self,
+                                                   ctx->cur_tone,
+                                                   (GAsyncReadyCallback)send_dtmf_ready,
+                                                   g_object_ref (task));
             return;
         }
         /* Fall through */
@@ -936,9 +962,9 @@ send_dtmf_task_step_next (GTask *task)
     case DTMF_STEP_STOP:
         send_dtmf_context_clear_timeout (ctx);
         if (need_stop && !is_pause) {
-            MM_BASE_CALL_GET_CLASS (self)->stop_dtmf (self,
-                                                      (GAsyncReadyCallback)stop_dtmf_ready,
-                                                      g_object_ref (task));
+            mm_base_call_get_ops (self)->stop_dtmf (self,
+                                                   (GAsyncReadyCallback)stop_dtmf_ready,
+                                                   g_object_ref (task));
             return;
         }
         /* Fall through */
@@ -997,7 +1023,8 @@ send_dtmf_task_new (MMBaseCall           *self,
     guint8            call_id;
 
     call_id = mm_base_call_get_index (self);
-    if (call_id == 0) {
+    /* Provider calls use opaque IDs, never a modem call index. */
+    if (!mm_base_call_is_ip (self) && call_id == 0) {
         g_set_error (error,
                      MM_CORE_ERROR,
                      MM_CORE_ERROR_INVALID_ARGS,
@@ -1086,8 +1113,8 @@ handle_send_dtmf_auth_ready (MMAuthProvider *authp,
     }
 
     /* Check if we do support doing DTMF at all */
-    if (!MM_BASE_CALL_GET_CLASS (ctx->self)->send_dtmf ||
-        !MM_BASE_CALL_GET_CLASS (ctx->self)->send_dtmf_finish) {
+    if (!mm_base_call_get_ops (ctx->self)->send_dtmf ||
+        !mm_base_call_get_ops (ctx->self)->send_dtmf_finish) {
         mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                                         "Sending dtmf is not supported by this modem");
         handle_send_dtmf_context_free (ctx);
@@ -1295,7 +1322,7 @@ mm_base_call_change_state (MMBaseCall        *self,
                 mm_call_state_reason_get_string (reason));
 
     if (new_state == MM_CALL_STATE_ACTIVE && self->priv->incoming_timeout &&
-        MM_BASE_CALL_GET_CLASS (self)->unlisted_ringing)
+        mm_base_call_get_ops (self)->unlisted_ringing)
         g_clear_handle_id (&self->priv->incoming_timeout, g_source_remove);
 
     /* Setup/cleanup unsolicited events  based on state transitions to/from ACTIVE */
@@ -1437,6 +1464,7 @@ mm_base_call_init (MMBaseCall *self)
 
     /* Each call is given a unique id to build its own DBus path */
     self->priv->dbus_id = id++;
+    mm_gdbus_call_set_audio_path (MM_GDBUS_CALL (self), "modem");
 
     /* Setup authorization provider */
     self->priv->authp = mm_auth_provider_get ();

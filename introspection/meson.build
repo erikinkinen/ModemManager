@@ -36,6 +36,7 @@ mm_ifaces_sms = files('org.freedesktop.ModemManager1.Sms.xml',)
 
 install_data(
   mm_ifaces + mm_ifaces_bearer + mm_ifaces_call + mm_ifaces_cbm +
-  mm_ifaces_modem + mm_ifaces_sim + mm_ifaces_sms,
+  mm_ifaces_modem + mm_ifaces_sim + mm_ifaces_sms +
+  files('org.freedesktop.ModemManager1.IMSProvider.xml'),
   install_dir: dbus_interfaces_dir,
 )

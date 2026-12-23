@@ -547,7 +547,7 @@ static void
 mm_call_qmi_class_init (MMCallQmiClass *klass)
 {
     GObjectClass    *object_class = G_OBJECT_CLASS (klass);
-    MMBaseCallClass *base_call_class = MM_BASE_CALL_CLASS (klass);
+    MMBaseCallOps *base_call_class = &MM_BASE_CALL_CLASS (klass)->ops;
 
     g_type_class_add_private (object_class, sizeof (MMCallQmiPrivate));
 

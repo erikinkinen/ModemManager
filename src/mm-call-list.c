@@ -56,12 +56,44 @@ mm_call_list_foreach (MMCallList            *self,
         callback (MM_BASE_CALL (l->data), user_data);
 }
 
+/* The modem only reports its own calls. Keep provider calls out of native
+ * reconciliation, audio setup and supplementary service operations. */
+void
+mm_call_list_foreach_modem (MMCallList            *self,
+                            MMCallListForeachFunc  callback,
+                            gpointer               user_data)
+{
+    GList *l;
+
+    for (l = self->priv->list; l; l = g_list_next (l)) {
+        if (!mm_base_call_is_ip (MM_BASE_CALL (l->data)))
+            callback (MM_BASE_CALL (l->data), user_data);
+    }
+}
+
 /*****************************************************************************/
 
 guint
 mm_call_list_get_count (MMCallList *self)
 {
     return g_list_length (self->priv->list);
+}
+
+gboolean
+mm_call_list_has_ongoing_calls (MMCallList *self,
+                                gboolean    ip_only)
+{
+    GList *l;
+
+    for (l = self->priv->list; l; l = g_list_next (l)) {
+        MMBaseCall *call = MM_BASE_CALL (l->data);
+        MMCallState state = mm_base_call_get_state (call);
+
+        if (state != MM_CALL_STATE_UNKNOWN && state != MM_CALL_STATE_TERMINATED &&
+            (!ip_only || mm_base_call_is_ip (call)))
+            return TRUE;
+    }
+    return FALSE;
 }
 
 GStrv
@@ -142,7 +174,7 @@ static guint
 cmp_call_by_index (MMBaseCall *call,
                    guint8     *index)
 {
-    return mm_base_call_get_index (call) - *index;
+    return mm_base_call_is_ip (call) ? 1 : mm_base_call_get_index (call) - *index;
 }
 
 MMBaseCall *

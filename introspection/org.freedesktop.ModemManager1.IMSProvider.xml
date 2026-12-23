@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!--
+  Provisional external voice provider protocol.
+
+  A privileged service owns org.freedesktop.ModemManager1.IMSProvider on
+  the system bus. ModemManager watches the name without activating it and
+  pins requests and signals to the verified unique owner. The provider
+  must restrict access to the ModemManager daemon. Clients continue to use
+  Modem.Voice and Call, including their usual authorization checks.
+-->
+<node name="/org/freedesktop/ModemManager1/IMSProvider">
+  <interface name="org.freedesktop.ModemManager1.IMSProvider">
+    <!--
+      GetStatus:
+      @status: The "modem" object path (o) and "registered" boolean (b).
+
+      The modem is the exact ModemManager modem object served by this
+      provider, or "/" when unbound. Registered means ready for new normal
+      voice calls. Existing calls remain controllable when registration is
+      lost. A packet bearer alone does not establish readiness.
+    -->
+    <method name="GetStatus">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+
+    <!--
+      GetCalls:
+      @calls: Full snapshot for the modem returned by GetStatus.
+
+      Each dictionary contains strings "uni" (non-empty, opaque call ID
+      unique for the lifetime of this owner), "number" (may be empty),
+      "direction" (incoming or outgoing), "state" (incoming, dialing,
+      ringing, active or terminated) and "reason" (e.g. accepted,
+      local-hangup, remote-hangup, refused-or-busy or error). Omission
+      of a previously reported call also indicates termination. A new
+      bus owner starts a new call namespace.
+    -->
+    <method name="GetCalls">
+      <arg name="calls" type="aa{sv}" direction="out"/>
+    </method>
+
+    <!--
+      Dial:
+      @number: Five to fifteen ASCII digits with an optional leading "+".
+      @uni: Call ID already visible to GetCalls on successful return.
+
+      Only ordinary numbers are eligible. Emergency calls and short codes
+      stay with the modem. A lost reply may mean a live call. Do not retry
+      on another bearer after dispatch.
+    -->
+    <method name="Dial">
+      <arg name="number" type="s" direction="in"/>
+      <arg name="uni" type="s" direction="out"/>
+    </method>
+
+    <!-- Successful replies acknowledge queued requests. The call snapshot
+         determines actual state transitions, including remote release. -->
+    <method name="Accept">
+      <arg name="uni" type="s" direction="in"/>
+    </method>
+    <method name="HangUp">
+      <arg name="uni" type="s" direction="in"/>
+    </method>
+    <method name="SendDtmf">
+      <arg name="uni" type="s" direction="in"/>
+      <arg name="tones" type="s" direction="in"/>
+    </method>
+
+    <!-- Invalidates both snapshots. Emit after changing status or calls.
+         The signal contains no subscriber or call information. -->
+    <signal name="Changed"/>
+  </interface>
+</node>

@@ -53,9 +53,7 @@ struct _MMBaseCall {
     MMBaseCallPrivate *priv;
 };
 
-struct _MMBaseCallClass {
-    MmGdbusCallSkeletonClass parent;
-
+typedef struct {
     /* The modem reports ringing via unsolicited indications only. */
     gboolean unlisted_ringing;
 
@@ -110,10 +108,22 @@ struct _MMBaseCallClass {
                                    GAsyncResult         *res,
                                    GError              **error);
 
+} MMBaseCallOps;
+
+struct _MMBaseCallClass {
+    MmGdbusCallSkeletonClass parent;
+    MMBaseCallOps ops;
 };
 
 GType mm_base_call_get_type (void);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMBaseCall, g_object_unref)
+
+/* Start with the plugin's operations. An IP provider may override them on
+ * individual calls before dispatch, without modifying the plugin class. */
+const MMBaseCallOps *mm_base_call_get_ops    (MMBaseCall          *self);
+void                 mm_base_call_set_ip_ops (MMBaseCall          *self,
+                                              const MMBaseCallOps *ops);
+gboolean             mm_base_call_is_ip      (MMBaseCall          *self);
 
 void             mm_base_call_export         (MMBaseCall *self);
 void             mm_base_call_unexport       (MMBaseCall *self);

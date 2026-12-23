@@ -356,6 +356,7 @@ base_sources = files(
   'mm-iface-modem-time.c',
   'mm-iface-modem-voice.c',
   'mm-iface-op-lock.c',
+  'mm-ims-provider.c',
   'mm-log-helpers.c',
   'mm-private-boxed-types.c',
   'mm-sleep-context.c',

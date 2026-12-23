@@ -436,6 +436,415 @@ test_fixture_cleanup (TestFixture *tf, gconstpointer unused)
 
 /****************************************************************/
 
+/****************************************************************/
+/* Run the real Voice and Call D-Bus handlers against a separate bus
+ * connection implementing the external provider XML. */
+
+#define IMS_NAME "org.freedesktop.ModemManager1.IMSProvider"
+#define IMS_PATH "/org/freedesktop/ModemManager1/IMSProvider"
+#define VOICE_IFACE "org.freedesktop.ModemManager1.Modem.Voice"
+#define CALL_IFACE "org.freedesktop.ModemManager1.Call"
+#define TEST_NUMBER "+358401234567"
+
+typedef struct {
+    GDBusConnection *bus;
+    const gchar     *modem;
+    gboolean         registered;
+    const gchar     *direction;
+    const gchar     *state;
+    const gchar     *uni;
+    guint            status_reads;
+    guint            snapshots;
+    guint            dials;
+    guint            accepts;
+    guint            hangups;
+    guint            tones;
+    gboolean         fail_dial;
+    gboolean         delay_dial;
+    GDBusMethodInvocation *dial;
+} Provider;
+
+static void
+notify_changed (Provider *provider)
+{
+    g_assert_true (g_dbus_connection_emit_signal (provider->bus, NULL, IMS_PATH, IMS_NAME,
+                                                   "Changed", NULL, NULL));
+}
+
+static void
+provider_method (GDBusConnection       *connection,
+                 const gchar           *sender,
+                 const gchar           *path,
+                 const gchar           *interface,
+                 const gchar           *method,
+                 GVariant              *parameters,
+                 GDBusMethodInvocation *invocation,
+                 gpointer               user_data)
+{
+    Provider *p = user_data;
+    const gchar *id;
+
+    if (g_str_equal (method, "GetStatus")) {
+        GVariantBuilder status;
+
+        p->status_reads++;
+        g_variant_builder_init (&status, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add (&status, "{sv}", "modem", g_variant_new_object_path (p->modem));
+        g_variant_builder_add (&status, "{sv}", "registered", g_variant_new_boolean (p->registered));
+        g_dbus_method_invocation_return_value (invocation, g_variant_new ("(a{sv})", &status));
+        return;
+    }
+    if (g_str_equal (method, "GetCalls")) {
+        GVariantBuilder calls;
+        GVariantBuilder dict;
+
+        p->snapshots++;
+        g_variant_builder_init (&calls, G_VARIANT_TYPE ("aa{sv}"));
+        if (p->state) {
+            g_variant_builder_init (&dict, G_VARIANT_TYPE_VARDICT);
+            g_variant_builder_add (&dict, "{sv}", "uni", g_variant_new_string (p->uni));
+            g_variant_builder_add (&dict, "{sv}", "direction", g_variant_new_string (p->direction));
+            g_variant_builder_add (&dict, "{sv}", "number", g_variant_new_string (TEST_NUMBER));
+            g_variant_builder_add (&dict, "{sv}", "state", g_variant_new_string (p->state));
+            g_variant_builder_add (&dict, "{sv}", "reason", g_variant_new_string ("refused-or-busy"));
+            g_variant_builder_add_value (&calls, g_variant_builder_end (&dict));
+        }
+        g_dbus_method_invocation_return_value (invocation, g_variant_new ("(aa{sv})", &calls));
+        return;
+    }
+
+    g_variant_get_child (parameters, 0, "&s", &id);
+    if (g_str_equal (method, "Dial")) {
+        p->dials++;
+        g_assert_cmpstr (id, ==, TEST_NUMBER);
+        if (p->fail_dial) {
+            g_dbus_method_invocation_return_dbus_error (invocation, IMS_NAME ".Failed", "Dial failed");
+            return;
+        }
+        p->direction = "outgoing";
+        p->state = "ringing";
+        /* The invalidation deliberately races the method reply. */
+        notify_changed (p);
+        if (p->delay_dial)
+            p->dial = invocation;
+        else
+            g_dbus_method_invocation_return_value (invocation, g_variant_new ("(s)", p->uni));
+        return;
+    }
+
+    g_assert_cmpstr (id, ==, p->uni);
+    if (g_str_equal (method, "Accept"))
+        p->accepts++;
+    else if (g_str_equal (method, "HangUp")) {
+        p->hangups++;
+        p->state = NULL;
+        notify_changed (p);
+    } else if (g_str_equal (method, "SendDtmf")) {
+        const gchar *tones;
+
+        g_variant_get_child (parameters, 1, "&s", &tones);
+        g_assert_cmpstr (tones, ==, "12#");
+        p->tones++;
+    } else
+        g_assert_not_reached ();
+    g_dbus_method_invocation_return_value (invocation, NULL);
+}
+
+static void
+provider_start (Provider *p, GTestDBus *bus)
+{
+    static const GDBusInterfaceVTable vtable = { .method_call = provider_method };
+    g_autoptr(GDBusNodeInfo) node = NULL;
+    g_autoptr(GVariant) result = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *xml = NULL;
+    guint registration;
+    guint32 reply;
+
+    g_assert_true (g_file_get_contents (IMS_PROVIDER_XML, &xml, NULL, &error));
+    node = g_dbus_node_info_new_for_xml (xml, &error);
+    g_assert_no_error (error);
+    p->bus = g_dbus_connection_new_for_address_sync (
+        g_test_dbus_get_bus_address (bus),
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+        NULL, NULL, &error);
+    g_assert_no_error (error);
+    registration = g_dbus_connection_register_object (p->bus, node->path, node->interfaces[0],
+                                                       &vtable, p, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpuint (registration, >, 0);
+    result = g_dbus_connection_call_sync (p->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                          "org.freedesktop.DBus", "RequestName",
+                                          g_variant_new ("(su)", IMS_NAME, 4), G_VARIANT_TYPE ("(u)"),
+                                          G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &error);
+    g_assert_no_error (error);
+    g_variant_get (result, "(u)", &reply);
+    g_assert_cmpuint (reply, ==, 1);
+}
+
+static void
+provider_stop (Provider *p)
+{
+    g_assert_true (g_dbus_connection_close_sync (p->bus, NULL, NULL));
+    g_clear_object (&p->bus);
+}
+
+#define WAIT_FOR(condition) G_STMT_START { \
+    gint64 deadline = g_get_monotonic_time () + 3 * G_TIME_SPAN_SECOND; \
+    while (!(condition) && g_get_monotonic_time () < deadline) { \
+        if (!g_main_context_iteration (NULL, FALSE)) \
+            g_usleep (1000); \
+    } \
+    g_assert_true (condition); \
+} G_STMT_END
+
+static void
+rpc_ready (GDBusConnection *connection,
+           GAsyncResult    *res,
+           GAsyncResult   **out_result)
+{
+    *out_result = g_object_ref (res);
+}
+
+static GVariant *
+rpc (TestFixture *tf, const gchar *path, const gchar *interface, const gchar *method, GVariant *args)
+{
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    GVariant *reply;
+
+    g_dbus_connection_call (tf->connection, MM_DBUS_SERVICE, path, interface, method, args, NULL,
+                            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, (GAsyncReadyCallback) rpc_ready, &result);
+    WAIT_FOR (result != NULL);
+    reply = g_dbus_connection_call_finish (tf->connection, result, &error);
+    g_assert_no_error (error);
+    return reply;
+}
+
+static void
+assert_audio_path (TestFixture *tf, MMBaseCall *call, const gchar *expected)
+{
+    g_autoptr(GVariant) reply = NULL;
+    g_autoptr(GVariant) value = NULL;
+
+    reply = rpc (tf, mm_base_call_get_path (call), "org.freedesktop.DBus.Properties",
+                 "Get", g_variant_new ("(ss)", CALL_IFACE, "AudioPath"));
+    g_variant_get (reply, "(v)", &value);
+    g_assert_cmpstr (g_variant_get_string (value, NULL), ==, expected);
+}
+
+static MMBaseCall *
+create_call (TestFixture *tf, const gchar *number, const gchar *expected_audio)
+{
+    GVariantBuilder props;
+    g_autoptr(GVariant) reply = NULL;
+    const gchar *path;
+    MMBaseCall *call;
+
+    g_variant_builder_init (&props, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add (&props, "{sv}", "number", g_variant_new_string (number));
+    reply = rpc (tf, mm_fake_modem_get_path (tf->modem), VOICE_IFACE,
+                 "CreateCall", g_variant_new ("(a{sv})", &props));
+    g_variant_get (reply, "(&o)", &path);
+    call = mm_call_list_get_call (mm_fake_modem_get_call_list (tf->modem), path);
+    g_assert_nonnull (call);
+    assert_audio_path (tf, call, expected_audio);
+    return call;
+}
+
+static void
+call_method (TestFixture *tf, MMBaseCall *call, const gchar *method, GVariant *args)
+{
+    g_autoptr(GVariant) reply = rpc (tf, mm_base_call_get_path (call), CALL_IFACE, method, args);
+
+    g_assert_true (g_variant_is_of_type (reply, G_VARIANT_TYPE_UNIT));
+}
+
+static void
+test_ims_provider (TestFixture *tf,
+                   gconstpointer unused)
+{
+    const gchar *path = mm_fake_modem_get_path (tf->modem);
+    MMCallList *list = mm_fake_modem_get_call_list (tf->modem);
+    Provider p = { .modem = "/", .registered = TRUE, .uni = "out-1" };
+    MMBaseCall *call, *incoming, *unstarted;
+    guint n;
+    g_autoptr(GVariant) reply = NULL;
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    const MMCallInfo release = { .state = MM_CALL_STATE_TERMINATED };
+
+    g_object_set (tf->modem, "g-object-path", path, MM_IFACE_MODEM_STATE, MM_MODEM_STATE_REGISTERED, NULL);
+    call = create_call (tf, TEST_NUMBER, "modem");
+    call_method (tf, call, "Start", NULL);
+    call_method (tf, call, "Hangup", NULL);
+
+    /* A provider serving another modem cannot route or inject calls. */
+    provider_start (&p, tf->dbus);
+    WAIT_FOR (p.status_reads == 1);
+    create_call (tf, TEST_NUMBER, "modem");
+    g_assert_cmpuint (p.snapshots, ==, 0);
+    p.modem = path;
+    p.registered = FALSE;
+    notify_changed (&p);
+    WAIT_FOR (p.snapshots == 1);
+    create_call (tf, TEST_NUMBER, "modem");
+    p.registered = TRUE;
+    notify_changed (&p);
+    WAIT_FOR (p.snapshots == 2);
+    create_call (tf, "112", "modem");
+    create_call (tf, "+911", "modem");
+    create_call (tf, "*123#", "modem");
+
+    call = create_call (tf, TEST_NUMBER, "ip");
+    n = mm_call_list_get_count (list);
+    call_method (tf, call, "Start", NULL);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_RINGING_OUT);
+    g_assert_cmpuint (mm_call_list_get_count (list), ==, n);
+    g_assert_cmpuint (p.dials, ==, 1);
+    g_assert_true (mm_call_list_has_ongoing_calls (list, TRUE));
+    p.state = "active";
+    notify_changed (&p);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_ACTIVE);
+    mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (tf->modem), NULL);
+    mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (tf->modem), &release);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_ACTIVE);
+    call_method (tf, call, "SendDtmf", g_variant_new ("(s)", "12#"));
+    g_assert_cmpuint (p.tones, ==, 1);
+    call_method (tf, call, "Hangup", NULL);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED);
+    g_assert_cmpuint (p.hangups, ==, 1);
+    g_assert_false (mm_call_list_has_ongoing_calls (list, FALSE));
+
+    /* An explicit provider error must never cause a second, native dial. */
+    p.fail_dial = TRUE;
+    call = create_call (tf, TEST_NUMBER, "ip");
+    g_dbus_connection_call (tf->connection, MM_DBUS_SERVICE, mm_base_call_get_path (call), CALL_IFACE,
+                            "Start", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL,
+                            (GAsyncReadyCallback) rpc_ready, &result);
+    WAIT_FOR (result != NULL);
+    reply = g_dbus_connection_call_finish (tf->connection, result, &error);
+    g_assert_null (reply);
+    g_assert_nonnull (error);
+    g_assert_cmpuint (p.dials, ==, 2);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_TERMINATED);
+    assert_audio_path (tf, call, "ip");
+    p.fail_dial = FALSE;
+
+    n = mm_call_list_get_count (list);
+    p.uni = "in-1";
+    p.direction = "incoming";
+    p.state = "incoming";
+    notify_changed (&p);
+    WAIT_FOR (mm_call_list_get_count (list) == n + 1);
+    incoming = mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN);
+    g_assert_nonnull (incoming);
+    assert_audio_path (tf, incoming, "ip");
+    call_method (tf, incoming, "Accept", NULL);
+    g_assert_cmpuint (p.accepts, ==, 1);
+    g_assert_cmpint (mm_base_call_get_state (incoming), ==, MM_CALL_STATE_RINGING_IN);
+    p.state = "active";
+    p.registered = FALSE;
+    notify_changed (&p);
+    WAIT_FOR (mm_base_call_get_state (incoming) == MM_CALL_STATE_ACTIVE);
+    create_call (tf, TEST_NUMBER, "modem");
+    reply = rpc (tf, path, VOICE_IFACE, "HangupAll", NULL);
+    WAIT_FOR (mm_base_call_get_state (incoming) == MM_CALL_STATE_TERMINATED);
+    g_assert_cmpuint (p.hangups, ==, 2);
+
+    /* Peer loss terminates live calls. An undispatched call can still use
+     * the modem. A new owner may reuse its predecessor's opaque IDs. */
+    p.registered = TRUE;
+    p.state = "incoming";
+    p.uni = "in-2";
+    notify_changed (&p);
+    WAIT_FOR (mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN) != NULL);
+    incoming = mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN);
+    unstarted = create_call (tf, TEST_NUMBER, "ip");
+    provider_stop (&p);
+    WAIT_FOR (mm_base_call_get_state (incoming) == MM_CALL_STATE_TERMINATED);
+    call_method (tf, unstarted, "Start", NULL);
+    assert_audio_path (tf, unstarted, "modem");
+    call_method (tf, unstarted, "Hangup", NULL);
+    g_assert_cmpuint (p.dials, ==, 2);
+    provider_start (&p, tf->dbus);
+    WAIT_FOR (mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN) != NULL);
+    call = mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN);
+    g_assert_true (call != incoming);
+    p.state = "terminated";
+    notify_changed (&p);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED);
+    g_assert_cmpuint (mm_gdbus_call_get_state_reason (MM_GDBUS_CALL (call)), ==,
+                      MM_CALL_STATE_REASON_REFUSED_OR_BUSY);
+    /* Registration can go away while an unstarted call is exported. */
+    unstarted = create_call (tf, TEST_NUMBER, "ip");
+    n = p.snapshots;
+    p.registered = FALSE;
+    notify_changed (&p);
+    WAIT_FOR (p.snapshots > n);
+    call_method (tf, unstarted, "Start", NULL);
+    assert_audio_path (tf, unstarted, "modem");
+    call_method (tf, unstarted, "Hangup", NULL);
+    g_assert_cmpuint (p.dials, ==, 2);
+
+    /* DeleteCall must release a live provider call before unexporting. */
+    n = mm_call_list_get_count (list);
+    p.state = "incoming";
+    p.uni = "in-3";
+    notify_changed (&p);
+    WAIT_FOR (mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN) != NULL);
+    incoming = mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN);
+    g_clear_pointer (&reply, g_variant_unref);
+    reply = rpc (tf, path, VOICE_IFACE, "DeleteCall", g_variant_new ("(o)", mm_base_call_get_path (incoming)));
+    g_assert_null (mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN));
+    g_assert_cmpuint (p.hangups, ==, 3);
+    g_assert_cmpuint (mm_call_list_get_count (list), ==, n);
+    provider_stop (&p);
+}
+
+static void
+test_ims_early_hangup (TestFixture *tf, gconstpointer unused)
+{
+    const gchar *path = mm_fake_modem_get_path (tf->modem);
+    Provider p = { .modem = path, .registered = TRUE, .uni = "out-1", .delay_dial = TRUE };
+    MMBaseCall *call;
+    g_autoptr(GAsyncResult) start_result = NULL;
+    g_autoptr(GAsyncResult) hangup_result = NULL;
+    g_autoptr(GVariant) started = NULL;
+    g_autoptr(GVariant) hung_up = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_object_set (tf->modem, "g-object-path", path, MM_IFACE_MODEM_STATE, MM_MODEM_STATE_REGISTERED, NULL);
+    provider_start (&p, tf->dbus);
+    WAIT_FOR (p.snapshots == 1);
+    /* Let the snapshot reply pass through the bus before placing a call. */
+    create_call (tf, "112", "modem");
+    call = create_call (tf, TEST_NUMBER, "ip");
+    g_dbus_connection_call (tf->connection, MM_DBUS_SERVICE, mm_base_call_get_path (call), CALL_IFACE,
+                            "Start", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL,
+                            (GAsyncReadyCallback) rpc_ready, &start_result);
+    WAIT_FOR (p.dial != NULL);
+    g_dbus_connection_call (tf->connection, MM_DBUS_SERVICE, mm_base_call_get_path (call), CALL_IFACE,
+                            "Hangup", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL,
+                            (GAsyncReadyCallback) rpc_ready, &hangup_result);
+    /* Round trip while Dial is pending. No synchronous wait or stray hangup. */
+    assert_audio_path (tf, call, "ip");
+    g_assert_null (start_result);
+    g_assert_null (hangup_result);
+    g_assert_cmpuint (p.hangups, ==, 0);
+    g_dbus_method_invocation_return_value (p.dial, g_variant_new ("(s)", p.uni));
+    WAIT_FOR (start_result && hangup_result);
+    started = g_dbus_connection_call_finish (tf->connection, start_result, &error);
+    g_assert_no_error (error);
+    hung_up = g_dbus_connection_call_finish (tf->connection, hangup_result, &error);
+    g_assert_no_error (error);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED);
+    g_assert_cmpuint (p.dials, ==, 1);
+    g_assert_cmpuint (p.hangups, ==, 1);
+    g_assert_cmpuint (mm_call_list_get_count (mm_fake_modem_get_call_list (tf->modem)), ==, 2);
+    provider_stop (&p);
+}
+
 static const Testcase tests[] = {
     {
         .desc = "/MM/Call/DTMF/send-one-accept-len",
@@ -509,6 +918,8 @@ int main (int argc, char **argv)
     g_test_init (&argc, &argv, NULL);
     mm_context_init (G_N_ELEMENTS (test_args), (gchar **) test_args);
 
+    TCASE ("/MM/Call/IMS/provider", NULL, test_ims_provider);
+    TCASE ("/MM/Call/IMS/early-hangup", NULL, test_ims_early_hangup);
     for (i = 0; i < G_N_ELEMENTS (tests); i++) {
         TCASE(tests[i].desc, &tests[i], test_dtmf_nostop);
         /* Test everything again for paired start/stop (eg QMI) */
