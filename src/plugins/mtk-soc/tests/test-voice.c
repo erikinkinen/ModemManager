@@ -15,9 +15,12 @@
 
 /* Synthetic replies only. No modem, network or filesystem operations. */
 
+#include <sys/socket.h>
+#include <unistd.h>
 #include "mm-mt6293.h"
 #include "mm-mtk-gen93.h"
 #include "mm-modem-mtk-soc.h"
+#include "mm-mtk-gen93-fs.h"
 #include "mm-mtk-soc-voice.h"
 
 #define IMS_PRIMARY 2
@@ -178,6 +181,31 @@ test_correlate (void)
 }
 
 static void
+test_handshake (void)
+{
+    g_autoptr(MMMtkGen93Fs) fs = mm_mtk_gen93_fs_new (16384);
+    guint32 hs2[] = { GUINT32_TO_LE (7), 0, 0, 0, 0 };
+    guint32 ack[2];
+    int pair[2];
+
+    g_assert_null (mm_mtk_gen93_fs_new (0));
+    g_assert_null (mm_mtk_gen93_fs_new (16385));
+    g_assert_cmpint (socketpair (AF_UNIX, SOCK_SEQPACKET, 0, pair), ==, 0);
+    g_assert_false (mm_mtk_gen93_fs_ready (fs));
+    g_assert_cmpint (send (pair[0], hs2, sizeof (hs2), 0), ==, sizeof (hs2));
+    g_assert_true (mm_mtk_gen93_fs_step (fs, pair[1]));
+    g_assert_true (mm_mtk_gen93_fs_ready (fs));
+    g_assert_cmpint (recv (pair[0], ack, sizeof (ack), MSG_DONTWAIT), ==, sizeof (ack));
+    g_assert_cmpuint (ack[0], ==, hs2[0]);
+    g_assert_cmpuint (ack[1], ==, 0);
+    g_assert_cmpint (send (pair[0], hs2, sizeof (hs2), 0), ==, sizeof (hs2));
+    g_assert_false (mm_mtk_gen93_fs_step (fs, pair[1]));
+    close (pair[0]);
+    g_assert_false (mm_mtk_gen93_fs_step (fs, pair[1]));
+    close (pair[1]);
+}
+
+static void
 test_registration (void)
 {
     g_assert_true (mm_mtk_soc_registration_allowed (MM_MODEM_3GPP_REGISTRATION_STATE_HOME, FALSE));
@@ -232,6 +260,7 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/platform", test_platform);
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
+    g_test_add_func ("/mtk-soc/session/handshake", test_handshake);
     g_test_add_func ("/mtk-soc/voice/modify", test_modify);
     g_test_add_func ("/mtk-soc/voice/activation", test_activation);
     g_test_add_func ("/mtk-soc/voice/invalid", test_invalid);

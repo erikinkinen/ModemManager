@@ -21,6 +21,7 @@
 #include "mm-plugin-common.h"
 #include "mm-mt6293.h"
 #include "mm-modem-mtk-soc.h"
+#include "mm-mt6293-session.h"
 
 #define MM_TYPE_PLUGIN_MTK_SOC mm_plugin_mtk_soc_get_type ()
 MM_DEFINE_PLUGIN (MTK_SOC, mtk_soc, MtkSoc)
@@ -73,6 +74,7 @@ mm_plugin_create_mtk_soc (void)
 static void
 mm_plugin_mtk_soc_init (MMPluginMtkSoc *self)
 {
+    mm_mt6293_session_attach (G_OBJECT (self));
 }
 
 static void

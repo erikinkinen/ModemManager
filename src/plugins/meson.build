@@ -789,6 +789,8 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-mtk-gen93-bearer.c',
     'mtk-soc/mm-modem-mtk-soc.c',
     'mtk-soc/mm-mtk-soc-network.c',
+    'mtk-soc/mm-mtk-gen93-fs.c',
+    'mtk-soc/mm-mt6293-session.c',
     'mtk-soc/mm-mtk-gen93-ims.c',
     'mtk-soc/mm-mtk-soc-voice.c',
     'mtk-soc/mm-mtk-soc-card.c',
@@ -802,6 +804,7 @@ if plugins_options['mtk-soc']
       'sources': files(
         'mtk-soc/tests/test-voice.c',
         'mtk-soc/mm-mtk-soc-voice.c',
+        'mtk-soc/mm-mtk-gen93-fs.c',
         'mtk-soc/mm-mtk-soc-network.c',
       ),
       'include_directories': mtk_soc_inc,
