@@ -566,7 +566,7 @@ mm_iface_modem_messaging_get_default_storage (MMIfaceModemMessaging *self)
     g_object_get (self,
                   MM_IFACE_MODEM_MESSAGING_SMS_DEFAULT_STORAGE, &storage,
                   NULL);
-    g_assert (storage != MM_SMS_STORAGE_UNKNOWN);
+    /* Direct delivery and submission do not require a default storage. */
     return storage;
 }
 

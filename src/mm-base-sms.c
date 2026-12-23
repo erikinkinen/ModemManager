@@ -425,6 +425,16 @@ handle_store_auth_ready (MMAuthProvider     *authp,
         return;
     }
 
+    if (ctx->storage == MM_SMS_STORAGE_UNKNOWN) {
+        ctx->storage = ctx->self->priv->default_storage;
+        if (ctx->storage == MM_SMS_STORAGE_UNKNOWN) {
+            mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                                           "No default SMS storage available");
+            handle_store_context_free (ctx);
+            return;
+        }
+    }
+
     mm_obj_info (ctx->self, "processing user request to store SMS message in storage '%s'...",
                  mm_sms_storage_get_string (ctx->storage));
 
@@ -507,12 +517,6 @@ handle_store (MMBaseSms             *self,
     ctx->self = g_object_ref (self);
     ctx->invocation = g_object_ref (invocation);
     ctx->storage = (MMSmsStorage)storage;
-
-    if (ctx->storage == MM_SMS_STORAGE_UNKNOWN) {
-        /* We'll set now the proper storage, taken from the default mem2 one */
-        ctx->storage = self->priv->default_storage;
-        g_assert (ctx->storage != MM_SMS_STORAGE_UNKNOWN);
-    }
 
     mm_auth_provider_authorize (self->priv->authp,
                                 invocation,
