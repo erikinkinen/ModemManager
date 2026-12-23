@@ -377,8 +377,35 @@ load_supported_storages_finish (MMIfaceModemMessaging *self, GAsyncResult *res,
                                 GArray **mem1, GArray **mem2, GArray **mem3, GError **error)
 {
     g_autofree gchar *response = g_task_propagate_pointer (G_TASK (res), error);
+    g_auto(GStrv)     lines = NULL;
+    const gchar      *cpms = NULL;
+    guint             i;
 
-    return response && mm_3gpp_parse_cpms_test_response (response, mem1, mem2, mem3, error);
+    if (!response)
+        return FALSE;
+
+    /* Startup indications may share the response with the capability
+     * lists. Only pass the tagged line to the generic group parser. */
+    lines = g_strsplit_set (response, "\r\n", -1);
+    for (i = 0; lines[i]; i++) {
+        const gchar *line = g_strstrip (lines[i]);
+
+        if (!g_str_has_prefix (line, "+CPMS:"))
+            continue;
+        if (cpms) {
+            cpms = NULL;
+            break;
+        }
+        cpms = line;
+    }
+
+    if (!cpms) {
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                             "Expected one +CPMS response");
+        return FALSE;
+    }
+
+    return mm_3gpp_parse_cpms_test_response (cpms, mem1, mem2, mem3, error);
 }
 
 static void
