@@ -131,7 +131,13 @@ gen_sources += custom_target(
 
 gdbus_ifaces = {
   'bearer': {'sources': mm_ifaces_bearer, 'object_manager': false},
-  'call': {'sources':  mm_ifaces_call, 'object_manager': false},
+  # Append the experimental getter after all existing MmGdbusCallIface
+  # members. Sorting it before AudioPort would break the public ABI.
+  'call': {
+    'sources': mm_ifaces_call,
+    'annotations': [['org.freedesktop.ModemManager1.Call:AudioPath', 'org.gtk.GDBus.Since', '1.26']],
+    'object_manager': false,
+  },
   'cbm': {'sources': mm_ifaces_cbm, 'object_manager': false},
   'manager': {'sources': mm_ifaces, 'object_manager': false},
   'sim': {'sources': mm_ifaces_sim, 'object_manager': false},
