@@ -22,15 +22,24 @@
 #include "mm-call-at.h"
 #include "mm-call-list.h"
 #include "mm-call-mtk-soc.h"
+#include "mm-log-object.h"
 #include "mm-modem-helpers.h"
+#include "mm-mtk-soc-voice.h"
 
-typedef MMCallAt MMCallMtkSoc;
+typedef struct {
+    MMCallAt  parent;
+    gboolean  answer_requested;
+    gboolean  answer_pending;
+    GTask    *pending_hangup;
+} MMCallMtkSoc;
+
 typedef MMCallAtClass MMCallMtkSocClass;
 
 G_DEFINE_TYPE (MMCallMtkSoc, mm_call_mtk_soc, MM_TYPE_CALL_AT)
 
 typedef struct {
     MMBaseCall *target;
+    gboolean    found;
     gboolean    other;
 } SingleCallCheck;
 
@@ -39,7 +48,9 @@ count_other (MMBaseCall *call, gpointer data)
 {
     SingleCallCheck *check = data;
 
-    if (call != check->target && mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED)
+    if (call == check->target)
+        check->found = TRUE;
+    else if (mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED)
         check->other = TRUE;
 }
 
@@ -50,11 +61,13 @@ single_call (MMBaseModem *modem, MMBaseCall *self)
     g_autoptr(MMCallList) list = NULL;
     SingleCallCheck check = { .target = self };
 
+    if (!modem || g_cancellable_is_cancelled (mm_base_modem_peek_cancellable (modem)))
+        return FALSE;
     g_object_get (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
     if (!list)
         return FALSE;
     mm_call_list_foreach_modem (list, count_other, &check);
-    return !check.other;
+    return check.found && !check.other;
 }
 
 /* Only one outgoing voice call can be attributed to this dial attempt.
@@ -154,69 +167,156 @@ start_call (MMBaseCall *self, GCancellable *cancellable, GAsyncReadyCallback cal
                                    (GAsyncReadyCallback) dial_ready, task);
 }
 
-static guint
-active_incoming_index (const gchar *response)
-{
-    g_autoptr(GRegex) pattern = NULL;
-    g_autoptr(GMatchInfo) info = NULL;
-    guint index;
+typedef struct {
+    GError *error;
+    gint64  deadline;
+    guint   checks;
+    guint   index;
+} AnswerContext;
 
-    /* Only the first five fields are required. The optional CLI trailer
-     * varies, and is not needed to confirm an answered voice call. */
-    pattern = g_regex_new ("^\\+CLCC:\\s*([1-7]),\\s*1,\\s*0,\\s*0,\\s*0(?:,|$)",
-                           G_REGEX_MULTILINE, 0, NULL);
-    if (!response || !g_regex_match (pattern, response, 0, &info) ||
-        !mm_get_uint_from_match_info (info, 1, &index))
-        return 0;
-    return index;
+static void
+answer_context_free (AnswerContext *ctx)
+{
+    g_clear_error (&ctx->error);
+    g_free (ctx);
+}
+
+static void dispatch_hangup (GTask *task, gboolean answered_call);
+static gboolean check_answer (GTask *task);
+
+static void
+finish_answer (GTask *task, GError *error)
+{
+    MMCallMtkSoc *self = g_task_get_source_object (task);
+    gboolean confirmed = !error;
+
+    self->answer_pending = FALSE;
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    /* Declining a ringing call cannot release an active call. */
+    if (self->pending_hangup)
+        dispatch_hangup (g_steal_pointer (&self->pending_hangup), confirmed);
+    g_object_unref (task);
+}
+
+static gboolean
+answer_current (MMBaseModem *modem, MMBaseCall *self)
+{
+    MMCallState state = mm_base_call_get_state (self);
+
+    return (state == MM_CALL_STATE_RINGING_IN || state == MM_CALL_STATE_ACTIVE) &&
+           single_call (modem, self);
 }
 
 static void
 answer_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     MMBaseCall *self = g_task_get_source_object (task);
-    GError *error = NULL;
+    AnswerContext *ctx = g_task_get_task_data (task);
+    g_autoptr(GError) error = NULL;
     const gchar *response;
-    guint index;
+    const gchar *result;
+    gboolean active = FALSE;
+    guint index = 0;
 
     response = mm_base_modem_at_command_finish (modem, res, &error);
-    index = active_incoming_index (response);
-    if (error)
-        g_task_return_error (task, error);
-    else if (!index || mm_base_call_get_state (self) == MM_CALL_STATE_TERMINATED)
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-                                 "MediaTek SoC modem did not confirm an active incoming voice call");
+    if (!answer_current (modem, self))
+        result = "stale";
+    else if (error || !response)
+        result = "failed";
+    else if (*response &&
+             (!mm_mtk_soc_voice_parse_incoming (response, &index, &active) ||
+              (ctx->index && index != ctx->index) ||
+              (mm_base_call_get_index (self) && index != mm_base_call_get_index (self))))
+        result = "unmatched";
     else {
-        mm_base_call_set_index (self, index);
-        g_task_return_boolean (task, TRUE);
+        if (*response) {
+            if (active) {
+                mm_base_call_set_index (self, index);
+                finish_answer (task, NULL);
+                return;
+            }
+            ctx->index = index;
+        }
+        /* An offered call may still be invisible just after ATA. Only
+         * repeat the read, never the command that changes call state. */
+        if (ctx->checks < 10 && g_get_monotonic_time () + 200 * G_TIME_SPAN_MILLISECOND < ctx->deadline) {
+            g_timeout_add (200, (GSourceFunc) check_answer, task);
+            return;
+        }
+        result = *response ? "ringing" : "empty";
     }
-    g_object_unref (task);
+
+    /* Do not log reply text or the caller information in the list. */
+    mm_obj_warn (self, "answer unconfirmed (ATA %s/%d, list %s, checks %u)",
+                 ctx->error ? g_quark_to_string (ctx->error->domain) : "ok",
+                 ctx->error ? ctx->error->code : 0, result, ctx->checks);
+    if (ctx->error)
+        finish_answer (task, g_steal_pointer (&ctx->error));
+    else if (error)
+        finish_answer (task, g_steal_pointer (&error));
+    else
+        finish_answer (task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                  "MediaTek SoC modem did not confirm an active incoming voice call"));
+}
+
+static gboolean
+check_answer (GTask *task)
+{
+    MMBaseCall *self = g_task_get_source_object (task);
+    AnswerContext *ctx = g_task_get_task_data (task);
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    if (!answer_current (modem, self) || g_get_monotonic_time () >= ctx->deadline) {
+        finish_answer (task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                                  "Incoming call confirmation expired"));
+        return G_SOURCE_REMOVE;
+    }
+    ctx->checks++;
+    mm_base_modem_at_command (modem, "+CLCC", 2, FALSE, (GAsyncReadyCallback) answer_checked, task);
+    return G_SOURCE_REMOVE;
 }
 
 static void
 answered (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
-    /* An intermediate response to ATA is not an indication of failure.
-     * Even a timeout can leave a network call active. Check CLCC before
-     * reporting the result and never issue a second ATA. */
-    mm_base_modem_at_command_finish (modem, res, NULL);
-    mm_base_modem_at_command (modem, "+CLCC", 5, FALSE,
-                              (GAsyncReadyCallback) answer_checked, task);
+    AnswerContext *ctx = g_task_get_task_data (task);
+
+    /* Even an error or timeout can leave a network call active. */
+    mm_base_modem_at_command_finish (modem, res, &ctx->error);
+    ctx->deadline = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
+    check_answer (task);
 }
 
 static void
 accept_call (MMBaseCall *self, GAsyncReadyCallback callback, gpointer data)
 {
+    MMCallMtkSoc *call = (MMCallMtkSoc *) self;
     g_autoptr(MMBaseModem) modem = NULL;
     GTask *task = g_task_new (self, NULL, callback, data);
+    AnswerContext *ctx;
 
     g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
-    if (!single_call (modem, self)) {
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
-                                 "Use explicit call waiting controls for multiple calls");
+    if (call->answer_pending) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "Already answering this call");
         g_object_unref (task);
         return;
     }
+    if (call->answer_requested || !single_call (modem, self)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "Expected a single unanswered incoming offer");
+        g_object_unref (task);
+        return;
+    }
+    ctx = g_new0 (AnswerContext, 1);
+    ctx->index = mm_base_call_get_index (self);
+    g_task_set_task_data (task, ctx, (GDestroyNotify) answer_context_free);
+    call->answer_requested = TRUE;
+    call->answer_pending = TRUE;
     mm_base_modem_at_command (modem, "ATA", 5, FALSE, (GAsyncReadyCallback) answered, task);
 }
 
@@ -297,26 +397,43 @@ declined (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
-hangup_call (MMBaseCall *self, GAsyncReadyCallback callback, gpointer data)
+dispatch_hangup (GTask *task, gboolean answered_call)
 {
+    MMBaseCall *self = g_task_get_source_object (task);
     g_autoptr(MMBaseModem) modem = NULL;
-    GTask *task = g_task_new (self, NULL, callback, data);
-    gboolean ringing = mm_base_call_get_state (self) == MM_CALL_STATE_RINGING_IN;
+    MMCallState state = mm_base_call_get_state (self);
 
     g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
-    if (!single_call (modem, self)) {
+    if (state == MM_CALL_STATE_TERMINATED || !single_call (modem, self)) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
-                                 "Cannot release multiple calls with one hang-up");
+                                 "Expected a single ongoing call");
         g_object_unref (task);
         return;
     }
     /* CHUP returns OK but leaves an offered incoming call ringing. */
-    if (ringing)
+    if (!answered_call && state == MM_CALL_STATE_RINGING_IN)
         mm_base_modem_at_command (modem, "+CHLD=0", 3, FALSE,
                                   (GAsyncReadyCallback) declined, task);
     else
         mm_base_modem_at_command (modem, "+CHUP", 5, FALSE,
                                   (GAsyncReadyCallback) released, task);
+}
+
+static void
+hangup_call (MMBaseCall *self, GAsyncReadyCallback callback, gpointer data)
+{
+    MMCallMtkSoc *call = (MMCallMtkSoc *) self;
+    GTask *task = g_task_new (self, NULL, callback, data);
+
+    if (!call->answer_pending)
+        dispatch_hangup (task, FALSE);
+    else if (!call->pending_hangup)
+        call->pending_hangup = task;
+    else {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "Already hanging up this call");
+        g_object_unref (task);
+    }
 }
 
 static void

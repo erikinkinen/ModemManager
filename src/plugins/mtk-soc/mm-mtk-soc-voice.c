@@ -32,6 +32,30 @@ number (const gchar *str, guint max, guint *out)
     return TRUE;
 }
 
+/* Accept only a single non-conference incoming voice call. The optional
+ * CLI trailer varies and is not needed to confirm the call state. */
+gboolean
+mm_mtk_soc_voice_parse_incoming (const gchar *response, guint *index, gboolean *active)
+{
+    g_auto(GStrv) fields = NULL;
+    guint i;
+
+    if (!response || !g_str_has_prefix (response, "+CLCC:") || strpbrk (response, "\r\n"))
+        return FALSE;
+    fields = g_strsplit (response + strlen ("+CLCC:"), ",", 6);
+    for (i = 0; i < 5; i++) {
+        if (!fields[i] || strlen (g_strstrip (fields[i])) != 1)
+            return FALSE;
+    }
+    if (fields[0][0] < '1' || fields[0][0] > '7' || fields[1][0] != '1' ||
+        (fields[2][0] != '0' && fields[2][0] != '4') ||
+        fields[3][0] != '0' || fields[4][0] != '0')
+        return FALSE;
+    *index = fields[0][0] - '0';
+    *active = (fields[2][0] == '0');
+    return TRUE;
+}
+
 static void
 drop_absent (MMMtkSocVoice *self, guint32 present)
 {

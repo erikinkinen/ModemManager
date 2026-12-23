@@ -49,6 +49,7 @@ typedef struct {
     MMMtkSocQueryResult qos_result;
 } MMMtkSocVoice;
 
+gboolean  mm_mtk_soc_voice_parse_incoming (const gchar *response, guint *index, gboolean *active);
 GRegex   *mm_mtk_soc_voice_event_regex (void);
 gboolean  mm_mtk_soc_voice_event       (MMMtkSocVoice *self, GMatchInfo *info);
 gboolean  mm_mtk_soc_voice_contexts    (MMMtkSocVoice *self, const gchar *response);

@@ -45,6 +45,30 @@ event (MMMtkSocVoice *state, const gchar *text)
 }
 
 static void
+test_incoming (void)
+{
+    static const gchar *invalid[] = {
+        NULL, "", "+CLCC:", "+CLCC: 1,1,0,0", "+CLCC: 1,1,0,0,",
+        "+CLCC: 0,1,0,0,0", "+CLCC: 8,1,0,0,0", "+CLCC: 1,0,0,0,0",
+        "+CLCC: 1,1,1,0,0", "+CLCC: 1,1,5,0,0", "+CLCC: 1,1,0,1,0",
+        "+CLCC: 1,1,0,0,1", "+CLCC: 1,1,0,0,00", "+CLCC: 1,1,0,0,0\n",
+        "+CLCC: 1,1,0,0,0,\"\",128\r\n+CLCC: 2,1,4,0,0",
+    };
+    guint index;
+    gboolean active;
+    guint i;
+
+    g_assert_true (mm_mtk_soc_voice_parse_incoming ("+CLCC: 7, 1, 4, 0, 0", &index, &active));
+    g_assert_cmpuint (index, ==, 7);
+    g_assert_false (active);
+    g_assert_true (mm_mtk_soc_voice_parse_incoming ("+CLCC:1,1,0,0,0,\"\",128", &index, &active));
+    g_assert_cmpuint (index, ==, 1);
+    g_assert_true (active);
+    for (i = 0; i < G_N_ELEMENTS (invalid); i++)
+        g_assert_false (mm_mtk_soc_voice_parse_incoming (invalid[i], &index, &active));
+}
+
+static void
 test_modify (void)
 {
     MMMtkSocVoice state = STATE;
@@ -330,6 +354,7 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);
+    g_test_add_func ("/mtk-soc/voice/incoming", test_incoming);
     g_test_add_func ("/mtk-soc/voice/modify", test_modify);
     g_test_add_func ("/mtk-soc/voice/activation", test_activation);
     g_test_add_func ("/mtk-soc/voice/invalid", test_invalid);
