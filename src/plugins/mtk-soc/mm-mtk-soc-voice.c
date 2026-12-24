@@ -32,6 +32,37 @@ number (const gchar *str, guint max, guint *out)
     return TRUE;
 }
 
+GRegex *
+mm_mtk_soc_voice_eaic_regex (void)
+{
+    /* Index, address, type, CS mode, sequence, optional forwarding
+     * fields. Do not retain or print caller or forwarding addresses.
+     * Leave the single-value mode and capability replies untouched. */
+#define EAIC_ADDRESS "(?:\"(?:\\+?[0-9]{1,40})?\"|(?:\\+?[0-9]{1,40})?)"
+    return g_regex_new ("\\r\\n\\+EAIC: *([1-7]) *, *" EAIC_ADDRESS
+                        " *, *([0-9]{1,3}) *, *(?:[0-9]|1[0-9]) *, *([0-9]{1,10})"
+                        "(?: *, *" EAIC_ADDRESS "){0,2} *\\r\\n",
+                        G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+#undef EAIC_ADDRESS
+}
+
+gboolean
+mm_mtk_soc_voice_parse_eaic (GMatchInfo *info, guint *index, guint *sequence)
+{
+    g_autofree gchar *index_str = g_match_info_fetch (info, 1);
+    g_autofree gchar *type_str = g_match_info_fetch (info, 2);
+    g_autofree gchar *seq_str = g_match_info_fetch (info, 3);
+    guint id, type, seq;
+
+    if (!number (index_str, 7, &id) || !id ||
+        !number (type_str, 255, &type) ||
+        !number (seq_str, G_MAXINT, &seq))
+        return FALSE;
+    *index = id;
+    *sequence = seq;
+    return TRUE;
+}
+
 /* Accept only a single non-conference incoming voice call. The optional
  * CLI trailer varies and is not needed to confirm the call state. */
 gboolean

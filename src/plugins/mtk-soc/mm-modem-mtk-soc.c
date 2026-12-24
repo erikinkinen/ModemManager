@@ -22,6 +22,7 @@
 #include "mm-modem-mtk-soc-private.h"
 #include "mm-mtk-gen93-bearer.h"
 #include "mm-mtk-gen93.h"
+#include "mm-mtk-soc-eaic.h"
 #include "mm-mtk-soc-card.h"
 #include "mm-mtk-gen93-ims.h"
 #include "mm-mt6293.h"
@@ -317,6 +318,7 @@ static void
 voice_iface_init (MMIfaceModemVoiceInterface *iface)
 {
     iface->create_call = mm_call_mtk_soc_new;
+    mm_mtk_soc_eaic_voice_init (iface);
 }
 
 /* The MediaTek SoC modem accepts +CNMI=? before its SIM message service is ready.
@@ -449,6 +451,7 @@ setup_ports (MMBroadbandModem *self)
 {
     MM_BROADBAND_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->setup_ports (self);
     mm_mtk_soc_card_init (MM_BASE_MODEM (self), MM_MT6293_IMS_DIR, mm_mtk_gen93_ims_active);
+    mm_mtk_soc_eaic_setup_port (MM_BASE_MODEM (self));
 }
 
 static void

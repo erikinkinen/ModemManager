@@ -794,6 +794,7 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-mt6293-session.c',
     'mtk-soc/mm-mtk-gen93-ims.c',
     'mtk-soc/mm-mtk-soc-voice.c',
+    'mtk-soc/mm-mtk-soc-eaic.c',
     'mtk-soc/mm-mtk-soc-card.c',
     'mtk-soc/mm-call-mtk-soc.c',
   )

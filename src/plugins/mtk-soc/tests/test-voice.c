@@ -45,6 +45,37 @@ event (MMMtkSocVoice *state, const gchar *text)
 }
 
 static void
+test_eaic (void)
+{
+    static const gchar *invalid[] = {
+        "3", "(0,1,2,3)", "0,,129,0,42", "8,,129,0,42", "1,,256,0,42",
+        "1,,129,20,42", "1,,129,0,-1", "1,,129,0,2147483648",
+        "1,,129,0,42;A", "1,,129,0,42,,,", "1,\"123,129,0,42",
+        "1,,129,0,42\rAT", "1,,129,0,42\nOK"
+    };
+    g_autoptr(GRegex) regex = mm_mtk_soc_voice_eaic_regex ();
+    g_autoptr(GMatchInfo) info = NULL;
+    guint index, seq, i;
+
+    g_assert_true (g_regex_match (regex, "\r\n+EAIC: 7,\"\",129,0,2147483647\r\n", 0, &info));
+    g_assert_true (mm_mtk_soc_voice_parse_eaic (info, &index, &seq));
+    g_assert_cmpuint (index, ==, 7);
+    g_assert_cmpuint (seq, ==, G_MAXINT);
+    g_clear_pointer (&info, g_match_info_free);
+    g_assert_true (g_regex_match (regex, "\r\n+EAIC:1,+123,145,0,0,\"456\",129\r\n", 0, &info));
+    g_assert_true (mm_mtk_soc_voice_parse_eaic (info, &index, &seq));
+    g_assert_cmpuint (index, ==, 1);
+    g_assert_cmpuint (seq, ==, 0);
+    for (i = 0; i < G_N_ELEMENTS (invalid); i++) {
+        g_autofree gchar *line = g_strdup_printf ("\r\n+EAIC: %s\r\n", invalid[i]);
+
+        g_clear_pointer (&info, g_match_info_free);
+        if (g_regex_match (regex, line, 0, &info))
+            g_assert_false (mm_mtk_soc_voice_parse_eaic (info, &index, &seq));
+    }
+}
+
+static void
 test_incoming (void)
 {
     static const gchar *invalid[] = {
@@ -354,6 +385,7 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);
+    g_test_add_func ("/mtk-soc/voice/eaic", test_eaic);
     g_test_add_func ("/mtk-soc/voice/incoming", test_incoming);
     g_test_add_func ("/mtk-soc/voice/modify", test_modify);
     g_test_add_func ("/mtk-soc/voice/activation", test_activation);
