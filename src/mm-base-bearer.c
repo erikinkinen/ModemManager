@@ -1214,7 +1214,11 @@ disconnect_ready (MMBaseBearer *self,
 
     if (!MM_BASE_BEARER_GET_CLASS (self)->disconnect_finish (self, res, &error)) {
         mm_obj_dbg (self, "couldn't disconnect: %s", error->message);
-        bearer_update_status (self, MM_BEARER_STATUS_CONNECTED);
+        /* A disconnect report may have already cleared the bearer
+         * while the AT operation was outstanding. A late error cannot
+         * restore the interface, nor should it change a new attempt. */
+        if (self->priv->status == MM_BEARER_STATUS_DISCONNECTING)
+            bearer_update_status (self, MM_BEARER_STATUS_CONNECTED);
         g_task_return_error (task, error);
     }
     else {
