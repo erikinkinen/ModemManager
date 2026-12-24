@@ -75,6 +75,9 @@ gboolean mm_mtk_gen93_inventory_match (const MMMtkGen93Inventory    *self,
                                     const gchar                *path,
                                     const gchar               **out_row);
 
+const gchar *mm_mtk_gen93_inventory_candidate (const MMMtkGen93Inventory *self,
+                                           const MMMtkGen93ContextOwner *peer);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMMtkGen93Inventory, mm_mtk_gen93_inventory_free)
 
 gboolean mm_mtk_gen93_parse_ipv6  (const gchar *text, struct in6_addr *addr);

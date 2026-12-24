@@ -334,3 +334,22 @@ mm_mtk_gen93_inventory_match (const MMMtkGen93Inventory    *self,
         *out_row = selected;
     return !path || selected;
 }
+
+/* During activation the second primary has no MM owner yet. Only expose
+ * its row if the other primary still matches the connected peer. Validate
+ * the complete pair again once the modem has supplied the new address. */
+const gchar *
+mm_mtk_gen93_inventory_candidate (const MMMtkGen93Inventory *self, const MMMtkGen93ContextOwner *peer)
+{
+    guint cid;
+
+    if (!self || !peer || !owner_matches (mm_mtk_gen93_inventory_peek (self, peer->cid), peer))
+        return NULL;
+    if (self->count == 1)
+        return "";
+    for (cid = 0; cid <= MM_MT6293_MAX_CID; cid++) {
+        if (cid != peer->cid && self->records[cid].row)
+            return self->records[cid].row;
+    }
+    return NULL;
+}

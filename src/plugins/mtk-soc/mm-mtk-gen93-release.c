@@ -23,6 +23,7 @@
 #include "mm-bearer-list.h"
 #include "mm-iface-modem.h"
 #include "mm-modem-helpers.h"
+#include "mm-log-object.h"
 
 #define CONTEXT "mt6293-primary-context"
 
@@ -94,6 +95,140 @@ mm_mtk_gen93_commit_context (GTask *task)
                             (GDestroyNotify) context_free);
 }
 
+/* Capture the other bearer at the start of the operation. Only the
+ * connected instance with the same context may survive a recheck. */
+#define PEER "mt6293-other-primary"
+typedef struct {
+    MMBaseBearer *bearer;
+    Context *ctx;
+} Peer;
+
+static void
+peer_free (Peer *peer)
+{
+    g_object_unref (peer->bearer);
+    g_free (peer);
+}
+
+typedef struct {
+    MMBaseBearer *source;
+    MMBaseBearer *other;
+    gboolean busy;
+} Selection;
+
+static void
+select_peer (MMBaseBearer *bearer, gpointer data)
+{
+    Selection *selection = data;
+    MMBearerStatus status;
+
+    if (selection->source == bearer)
+        return;
+    status = mm_base_bearer_get_status (bearer);
+    if (status == MM_BEARER_STATUS_DISCONNECTED)
+        return;
+    if (selection->other || status != MM_BEARER_STATUS_CONNECTED)
+        selection->busy = TRUE;
+    selection->other = bearer;
+}
+
+static gboolean
+mapped (Context *ctx)
+{
+    g_autofree gchar *path = g_build_filename ("/sys/class/net", ctx->device, "ccmni_id", NULL);
+    g_autofree gchar *value = NULL;
+
+    return g_file_get_contents (path, &value, NULL, NULL) &&
+           mm_get_uint_from_str (g_strstrip (value), &ctx->owner.ccmni_id) &&
+           mm_mtk_gen93_ccmni_matches (ctx->owner.transaction, ctx->owner.ccmni_id);
+}
+
+gboolean
+mm_mtk_gen93_peer_current (MMBaseModem *modem, GTask *task)
+{
+    Peer *peer = g_object_get_data (G_OBJECT (task), PEER);
+    g_autoptr(MMBearerList) list = NULL;
+    g_autoptr(MMBaseModem) parent = NULL;
+    Selection selection = { g_task_get_source_object (task), NULL, FALSE };
+    MMBearerProperties *props;
+    Context *ctx;
+
+    g_object_get (modem, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
+    if (list)
+        mm_bearer_list_foreach (list, select_peer, &selection);
+    if (selection.busy || selection.other != (peer ? peer->bearer : NULL))
+        return FALSE;
+    if (!peer)
+        return TRUE;
+    g_object_get (peer->bearer, MM_BASE_BEARER_MODEM, &parent, NULL);
+    ctx = g_object_get_data (G_OBJECT (peer->bearer), CONTEXT);
+    props = mm_base_bearer_peek_config (peer->bearer);
+    return parent == modem && props && ctx && ctx == peer->ctx &&
+           ctx->owner.path && !g_strcmp0 (ctx->owner.path, mm_base_bearer_get_path (peer->bearer)) &&
+           !g_strcmp0 (ctx->owner.apn, mm_bearer_properties_get_apn (props)) &&
+           (ctx->owner.role != MM_MTK_GEN93_ROLE_IMS ||
+            mm_mtk_gen93_ims_owns (modem, G_OBJECT (peer->bearer), FALSE)) && mapped (ctx);
+}
+
+gboolean
+mm_mtk_gen93_select_peer (MMBaseModem *modem, GTask *task, MMMtkGen93ContextRole role)
+{
+    g_autoptr(MMBearerList) list = NULL;
+    Selection selection = { g_task_get_source_object (task), NULL, FALSE };
+    Context *ctx;
+    Peer *peer;
+
+    g_object_get (modem, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
+    if (list)
+        mm_bearer_list_foreach (list, select_peer, &selection);
+    if (selection.busy)
+        return FALSE;
+    if (!selection.other)
+        return TRUE;
+    ctx = g_object_get_data (G_OBJECT (selection.other), CONTEXT);
+    if (!ctx || ctx->owner.role == role || !ctx->explicit_at)
+        return FALSE;
+    peer = g_new (Peer, 1);
+    peer->bearer = g_object_ref (selection.other);
+    peer->ctx = ctx;
+    g_object_set_data_full (G_OBJECT (task), PEER, peer, (GDestroyNotify) peer_free);
+    return mm_mtk_gen93_peer_current (modem, task);
+}
+
+gboolean
+mm_mtk_gen93_has_peer (GTask *task)
+{
+    return g_object_get_data (G_OBJECT (task), PEER) != NULL;
+}
+
+static gboolean
+match_set (MMBaseModem *modem, GTask *task, const MMMtkGen93Inventory *inventory, Context *target)
+{
+    Peer *peer = g_object_get_data (G_OBJECT (task), PEER);
+    MMMtkGen93ContextOwner owners[2];
+    guint count = 0;
+
+    if (!mm_mtk_gen93_peer_current (modem, task))
+        return FALSE;
+    if (peer)
+        owners[count++] = peer->ctx->owner;
+    if (target) {
+        if (!mapped (target))
+            return FALSE;
+        owners[count++] = target->owner;
+    }
+    return mm_mtk_gen93_inventory_match (inventory, owners, count, NULL, NULL);
+}
+
+gboolean
+mm_mtk_gen93_match_contexts (MMBaseModem *modem, GTask *task, const MMMtkGen93Inventory *inventory,
+                           gboolean include_pending)
+{
+    Context *ctx = include_pending ? g_object_get_data (G_OBJECT (task), CONTEXT) : NULL;
+
+    return (!include_pending || ctx) && match_set (modem, task, inventory, ctx);
+}
+
 typedef enum {
     READ_LOCAL,
     READ_CONTEXTS,
@@ -114,7 +249,7 @@ typedef struct {
     GRegex         *event;
     gboolean        stale;
     gboolean        dispatched;
-    gboolean        peer;
+    GTask          *operation;
     gboolean        rollback;
 } Release;
 
@@ -149,15 +284,6 @@ release_event (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
     r->stale = TRUE;
 }
 
-static void
-check_other (MMBaseBearer *bearer, gpointer data)
-{
-    Release *r = data;
-
-    if (r->bearer != bearer && mm_base_bearer_get_status (bearer) != MM_BEARER_STATUS_DISCONNECTED)
-        r->peer = TRUE;
-}
-
 /* Recheck at serial dispatch too. A remap or a local ownership change
  * while a command waits in the port queue invalidates this operation. */
 static gboolean
@@ -169,8 +295,6 @@ still_owned (gpointer data)
     g_autoptr(MMBaseModem) parent = NULL;
     g_autoptr(MMBearerList) list = NULL;
     g_autoptr(MMBaseBearer) current = NULL;
-    g_autofree gchar *path = NULL;
-    g_autofree gchar *value = NULL;
     MMMtkGen93ContextOwner *owner;
     MMBearerProperties *props;
 
@@ -190,13 +314,7 @@ still_owned (gpointer data)
     current = mm_bearer_list_find_by_path (list, owner->path);
     if (current != r->bearer)
         return FALSE;
-    mm_bearer_list_foreach (list, check_other, r);
-    if (r->peer)
-        return FALSE;
-    path = g_build_filename ("/sys/class/net", r->ctx->device, "ccmni_id", NULL);
-    return g_file_get_contents (path, &value, NULL, NULL) &&
-           mm_get_uint_from_str (g_strstrip (value), &owner->ccmni_id) &&
-           owner->ccmni_id == owner->transaction % 100;
+    return mm_mtk_gen93_peer_current (modem, r->operation) && mapped (r->ctx);
 }
 
 static gboolean
@@ -268,7 +386,7 @@ release_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     case READ_STATES:
         inventory = mm_mtk_gen93_inventory_parse (r->rows, str);
         g_clear_pointer (&r->rows, g_free);
-        if (!mm_mtk_gen93_inventory_match (inventory, owner, 1, NULL, NULL))
+        if (!match_set (modem, r->operation, inventory, r->ctx))
             goto fail;
         command = r->ctx->explicit_at ? g_strdup_printf ("+EAPNACT=0,%u,1", owner->cid) :
                                         g_strdup ("+EIMS=0");
@@ -281,7 +399,7 @@ release_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     case CHECK_STATES:
         inventory = mm_mtk_gen93_inventory_parse (r->rows, str);
         if (mm_mtk_gen93_inventory_state (inventory, owner->cid) != MM_MTK_GEN93_CONTEXT_INACTIVE ||
-            !mm_mtk_gen93_inventory_match (inventory, NULL, 0, NULL, NULL))
+            !match_set (modem, r->operation, inventory, NULL))
             goto fail;
         if (owner->role == MM_MTK_GEN93_ROLE_IMS) {
             if (!r->ctx->explicit_at)
@@ -331,6 +449,7 @@ mm_mtk_gen93_release_context (MMBaseModem         *modem,
     /* The outer task holds the bearer and the packet mutation lease
      * until its callback finishes. Never borrow another operation's data. */
     g_task_set_task_data (task, r, (GDestroyNotify) release_free);
+    r->operation = operation;
     r->bearer = g_task_get_source_object (operation);
     r->holder = rollback ? G_OBJECT (operation) : G_OBJECT (r->bearer);
     r->rollback = rollback;
@@ -347,4 +466,143 @@ mm_mtk_gen93_release_context (MMBaseModem         *modem,
     mm_port_serial_at_add_unsolicited_msg_handler (r->primary, r->event, release_event, r, NULL);
     command = g_strdup_printf ("+CGPADDR=%u", cid);
     mm_base_modem_at_command (modem, command, 5, FALSE, (GAsyncReadyCallback) release_ready, task);
+}
+
+/* A peer may share the AT port with the new context. Query the peer
+ * address separately because neither CGCONTRDP row carries it. */
+typedef struct {
+    GTask *operation;
+    gchar *rows;
+    gboolean first_ims_poll;
+    gboolean address_checked;
+} Query;
+
+static void
+query_free (Query *query)
+{
+    g_free (query->rows);
+    g_free (query);
+}
+
+/* With an Internet bearer up, CGPADDR is the first read after EIMSCFG.
+ * Gen93 may prefix the reply with feature notifications. Request a
+ * clean sample once, only if the original peer address is present and
+ * there are no other address, context or mapping records. */
+static gboolean
+feature_indications (Context *ctx, const gchar *str)
+{
+    g_auto(GStrv) lines = g_strsplit (str, "\r\n", -1);
+    gboolean feature = FALSE;
+    gboolean matched = FALSE;
+    guint i;
+
+    for (i = 0; lines[i]; i++) {
+        const gchar *line = lines[i];
+
+        if (!*line)
+            continue;
+        if (g_str_has_prefix (line, "+CGPADDR:")) {
+            g_autofree gchar *address = ctx->read_local (ctx->owner.cid, line, ctx->explicit_at);
+
+            if (matched || !address || g_strcmp0 (address, ctx->owner.local_address))
+                return FALSE;
+            matched = TRUE;
+        } else if (g_str_has_prefix (line, "+EIMS:"))
+            feature = TRUE;
+        else if (*line != '+' || !strchr (line, ':') || g_str_has_prefix (line, "+CG") ||
+                 g_str_has_prefix (line, "+EIF") || g_str_has_prefix (line, "+EIMSPDN"))
+            return FALSE;
+    }
+    return feature && matched;
+}
+
+static void
+query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    Query *query = g_task_get_task_data (task);
+    Peer *peer = g_object_get_data (G_OBJECT (query->operation), PEER);
+    g_autoptr(GError) error = NULL;
+    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+
+    if (error)
+        g_task_return_error (task, g_steal_pointer (&error));
+    else if (!str || strnlen (str, 4097) > 4096 ||
+             !mm_mtk_gen93_peer_current (modem, query->operation))
+        goto fail;
+    else if (!query->address_checked) {
+        Context *ctx = peer->ctx;
+        g_autofree gchar *address = ctx->read_local (ctx->owner.cid, str, ctx->explicit_at);
+
+        if (!address && query->first_ims_poll && feature_indications (ctx, str)) {
+            g_autofree gchar *command = g_strdup_printf ("+CGPADDR=%u", ctx->owner.cid);
+
+            query->first_ims_poll = FALSE;
+            mm_obj_msg (modem, "rechecking data address after IMS feature indications");
+            mm_base_modem_at_command (modem, command, 5, FALSE, (GAsyncReadyCallback) query_ready, task);
+            return;
+        }
+        if (!address || g_strcmp0 (address, ctx->owner.local_address))
+            goto fail;
+        query->address_checked = TRUE;
+        mm_base_modem_at_command (modem, "+CGCONTRDP", 5, FALSE, (GAsyncReadyCallback) query_ready, task);
+        return;
+    } else if (!query->rows) {
+        query->rows = g_strdup (str);
+        mm_base_modem_at_command (modem, "+CGACT?", 5, FALSE, (GAsyncReadyCallback) query_ready, task);
+        return;
+    } else {
+        g_autoptr(MMMtkGen93Inventory) inventory = mm_mtk_gen93_inventory_parse (query->rows, str);
+
+        if (!mm_mtk_gen93_inventory_candidate (inventory, &peer->ctx->owner))
+            goto fail;
+        g_task_return_pointer (task, g_steal_pointer (&inventory), (GDestroyNotify) mm_mtk_gen93_inventory_free);
+    }
+    g_object_unref (task);
+    return;
+fail:
+    g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                             "Cannot confirm the other MT6293 primary context (%s)",
+                             !query->address_checked ? "address" : !query->rows ? "contexts" : "inventory");
+    g_object_unref (task);
+}
+
+void
+mm_mtk_gen93_query_contexts (MMBaseModem *modem, GTask *operation,
+                              gboolean first_ims_poll, GAsyncReadyCallback callback)
+{
+    GTask *task = g_task_new (modem, g_task_get_cancellable (operation), callback, operation);
+    Query *query = g_new0 (Query, 1);
+    Peer *peer = g_object_get_data (G_OBJECT (operation), PEER);
+    g_autofree gchar *command = NULL;
+
+    query->operation = operation;
+    query->first_ims_poll = first_ims_poll;
+    g_task_set_task_data (task, query, (GDestroyNotify) query_free);
+    if (!peer || !mm_mtk_gen93_peer_current (modem, operation)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "MT6293 peer changed during setup");
+        g_object_unref (task);
+        return;
+    }
+    command = g_strdup_printf ("+CGPADDR=%u", peer->ctx->owner.cid);
+    mm_base_modem_at_command (modem, command, 5, FALSE, (GAsyncReadyCallback) query_ready, task);
+}
+
+const gchar *
+mm_mtk_gen93_query_finish (MMBaseModem *modem, GTask *operation, GAsyncResult *res,
+                        MMMtkGen93Inventory **inventory, GError **error)
+{
+    Peer *peer = g_object_get_data (G_OBJECT (operation), PEER);
+    const gchar *row;
+
+    g_clear_pointer (inventory, mm_mtk_gen93_inventory_free);
+    *inventory = g_task_propagate_pointer (G_TASK (res), error);
+    if (!*inventory)
+        return NULL;
+    if (mm_mtk_gen93_peer_current (modem, operation) &&
+        (row = mm_mtk_gen93_inventory_candidate (*inventory, &peer->ctx->owner)))
+        return row;
+    g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                         "MT6293 peer changed during query");
+    return NULL;
 }

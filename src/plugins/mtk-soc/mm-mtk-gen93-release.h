@@ -21,6 +21,12 @@
 
 typedef gchar *(*MMMtkGen93ReadLocal) (guint cid, const gchar *str, gboolean explicit_at);
 
+gboolean mm_mtk_gen93_select_peer (MMBaseModem *modem, GTask *task, MMMtkGen93ContextRole role);
+gboolean mm_mtk_gen93_has_peer (GTask *task);
+gboolean mm_mtk_gen93_peer_current (MMBaseModem *modem, GTask *task);
+gboolean mm_mtk_gen93_match_contexts (MMBaseModem *modem, GTask *task, const MMMtkGen93Inventory *inventory,
+                                    gboolean include_pending);
+
 void mm_mtk_gen93_record_context (GTask               *task,
                                MMMtkGen93ContextRole  role,
                                const gchar         *device,
@@ -40,5 +46,10 @@ void mm_mtk_gen93_release_context (MMBaseModem         *modem,
                                 guint                cid,
                                 gboolean             rollback,
                                 GAsyncReadyCallback  callback);
+
+void mm_mtk_gen93_query_contexts (MMBaseModem *modem, GTask *operation,
+                              gboolean first_ims_poll, GAsyncReadyCallback callback);
+const gchar *mm_mtk_gen93_query_finish (MMBaseModem *modem, GTask *operation, GAsyncResult *res,
+                                     MMMtkGen93Inventory **inventory, GError **error);
 
 #endif

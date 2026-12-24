@@ -21,5 +21,6 @@
 
 void mm_mtk_gen93_setup_bearer (MMIfaceModemInterface *iface);
 void mm_mtk_gen93_setup_eps    (MMIfaceModem3gppInterface *iface);
+gboolean mm_mtk_gen93_is_ims_profile (MMBearerProperties *props);
 
 #endif

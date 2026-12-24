@@ -181,7 +181,8 @@ confirmed (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     guint count = 0;
     mm_base_modem_at_command_finish (modem, res, &error);
 
-    if (!error && (!network_allowed (modem, act) || g_cancellable_is_cancelled (g_task_get_cancellable (task))))
+    if (!error && (!mm_mtk_gen93_peer_current (modem, task) || !mapping_matches (act) ||
+                   !network_allowed (modem, act) || g_cancellable_is_cancelled (g_task_get_cancellable (task))))
         g_set_error_literal (&error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "Activation interrupted");
     if (error) {
         rollback (modem, task, error);
@@ -227,7 +228,10 @@ ip_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     Activation *act = g_task_get_task_data (task);
     g_autofree gchar *command = NULL;
     GError *error = NULL;
-    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+    g_autoptr(MMMtkGen93Inventory) inventory = NULL;
+    const gchar *str = mm_mtk_gen93_has_peer (task) ?
+        mm_mtk_gen93_query_finish (modem, task, res, &inventory, &error) :
+        mm_base_modem_at_command_finish (modem, res, &error);
 
     if (!error && !parse_dns (act, str, &act->dns1, &act->dns2))
         g_set_error_literal (&error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Invalid MT6293 context or DNS");
@@ -240,6 +244,11 @@ ip_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     mm_mtk_gen93_record_context (task, MM_MTK_GEN93_ROLE_DATA, mm_port_get_device (act->port),
                               act->apn, act->aid, act->ebi, act->transaction,
                               act->offered_ip, act->ip, TRUE, data_local);
+    if (inventory && !mm_mtk_gen93_match_contexts (modem, task, inventory, TRUE)) {
+        rollback (modem, task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                   "Inconsistent data and IMS contexts"));
+        return;
+    }
     command = g_strdup_printf ("+EIF=%u,\"ifst\",\"up\",1", act->transaction);
     mm_base_modem_at_command (modem, command, 10, FALSE, (GAsyncReadyCallback) confirmed, task);
 }
@@ -257,6 +266,10 @@ address_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         g_set_error_literal (&error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Missing CCMNI address");
     if (error) {
         rollback (modem, task, error);
+        return;
+    }
+    if (mm_mtk_gen93_has_peer (task)) {
+        mm_mtk_gen93_query_contexts (modem, task, FALSE, (GAsyncReadyCallback) ip_ready);
         return;
     }
     command = g_strdup_printf ("+CGCONTRDP=%u", act->aid);
@@ -348,7 +361,8 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         act->failure = g_steal_pointer (&error);
     g_clear_error (&error);
     if (!act->failure && !act->initial &&
-        (!network_allowed (modem, act) || g_cancellable_is_cancelled (g_task_get_cancellable (task))))
+        (!mm_mtk_gen93_peer_current (modem, task) || !network_allowed (modem, act) ||
+         g_cancellable_is_cancelled (g_task_get_cancellable (task))))
         act->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "Profile setup interrupted");
 
     /* Always release the APN table even if the second write fails. Never
@@ -429,8 +443,8 @@ load_initial_settings_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError 
     return g_task_propagate_pointer (G_TASK (res), error);
 }
 
-static gboolean
-is_ims_profile (MMBearerProperties *props)
+gboolean
+mm_mtk_gen93_is_ims_profile (MMBearerProperties *props)
 {
     const gchar *apn = mm_bearer_properties_get_apn (props);
 
@@ -457,7 +471,7 @@ ordinary_profile (MMBearerProperties *props, gboolean initial)
 
     /* NetworkManager offers multiple methods including NONE when
      * an unauthenticated IPv4 connection is acceptable. */
-    return !is_ims_profile (props) &&
+    return !mm_mtk_gen93_is_ims_profile (props) &&
            mm_mtk_soc_apn_valid (mm_bearer_properties_get_apn (props)) &&
            mm_bearer_properties_get_profile_id (props) == MM_3GPP_PROFILE_ID_UNKNOWN &&
            (ip == MM_BEARER_IP_FAMILY_IPV4 || ip == MM_BEARER_IP_FAMILY_NONE || ip == MM_BEARER_IP_FAMILY_ANY) &&
@@ -502,6 +516,26 @@ mm_mtk_gen93_setup_eps (MMIfaceModem3gppInterface *iface)
 }
 
 static void
+data_peer_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    g_autoptr(MMMtkGen93Inventory) inventory = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *row = mm_mtk_gen93_query_finish (modem, task, res, &inventory, &error);
+
+    if (error || !row || *row || !network_allowed (modem, g_task_get_task_data (task)) ||
+        !mm_mtk_gen93_match_contexts (modem, task, inventory, FALSE)) {
+        if (!error)
+            error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                         "Unexpected active packet context");
+        g_task_return_error (task, g_steal_pointer (&error));
+        g_object_unref (task);
+        return;
+    }
+    mm_base_modem_at_command (modem, "+EAPNLOCK=1", 10, FALSE,
+                              (GAsyncReadyCallback) profile_ready, task);
+}
+
+static void
 connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *primary,
               MMPortSerialAt *secondary, GCancellable *cancellable,
               GAsyncReadyCallback callback, gpointer data)
@@ -513,7 +547,7 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
 
     if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (modem), task, TRUE))
         return;
-    if (is_ims_profile (props)) {
+    if (mm_mtk_gen93_is_ims_profile (props)) {
         mm_mtk_gen93_ims_connect (MM_BASE_MODEM (modem), primary, props, task);
         return;
     }
@@ -535,6 +569,10 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     }
     act->apn = g_strdup (apn);
     act->primary = g_object_ref (primary);
+    if (mm_mtk_gen93_has_peer (task)) {
+        mm_mtk_gen93_query_contexts (MM_BASE_MODEM (modem), task, FALSE, (GAsyncReadyCallback) data_peer_ready);
+        return;
+    }
     mm_base_modem_at_command (MM_BASE_MODEM (modem), "+EAPNLOCK=1", 10, FALSE,
                               (GAsyncReadyCallback) profile_ready, task);
 }
@@ -567,7 +605,7 @@ disconnect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialA
 
     if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (modem), task, TRUE))
         return;
-    if (is_ims_profile (mm_base_bearer_peek_config (MM_BASE_BEARER (self)))) {
+    if (mm_mtk_gen93_is_ims_profile (mm_base_bearer_peek_config (MM_BASE_BEARER (self)))) {
         mm_mtk_gen93_ims_disconnect (MM_BASE_MODEM (modem), task, port, cid);
         return;
     }

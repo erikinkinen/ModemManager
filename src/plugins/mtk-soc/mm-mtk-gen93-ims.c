@@ -103,6 +103,7 @@ typedef struct {
     gboolean disconnect;
     gchar *proxies;
     gchar *mapped_address;
+    MMMtkGen93Inventory *inventory;
 } ImsOperation;
 
 static gboolean
@@ -272,6 +273,7 @@ ims_operation_free (ImsOperation *op)
     g_clear_pointer (&op->mapping, g_regex_unref);
     g_clear_pointer (&op->activation, g_regex_unref);
     g_clear_error (&op->failure);
+    g_clear_pointer (&op->inventory, mm_mtk_gen93_inventory_free);
     g_free (op->proxies);
     g_free (op->mapped_address);
     g_free (op);
@@ -490,6 +492,9 @@ ims_publish (GTask *task, const gchar *str)
                               mm_bearer_properties_get_apn (mm_base_bearer_peek_config (MM_BASE_BEARER (bearer))),
                               op->cid, op->ebi, op->transaction, op->mapped_address,
                               local, op->explicit_at, ims_local);
+    if (mm_mtk_gen93_has_peer (task) &&
+        !mm_mtk_gen93_match_contexts (op->modem, task, op->inventory, TRUE))
+        return FALSE;
     env = g_strdup_printf ("DEV=" IMS_DEVICE "\nLOCAL=%s\nPCSCF_DISCOVERED=%s\nPCSCF_DISCOVERY=found\n",
                            local, op->proxies);
     if (!g_file_set_contents_full (IMS_ENV, env, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &op->failure))
@@ -642,12 +647,22 @@ ims_idle_contexts (const gchar *str)
         "\\A\\+CGACT: *[0-9]+, *0(?:(?:\\r?\\n){1,2}\\+CGACT: *[0-9]+, *0)*\\z", str, 0, 0));
 }
 
+static gboolean
+query_with_peer (GTask *task, ImsStep step)
+{
+    return mm_mtk_gen93_has_peer (task) &&
+           (step == CHECK_IDLE || step == CHECK_ACTIVE || step == REQUEST_ACTIVE ||
+            step == REQUEST_CONTEXT || step == READ_CONTEXT);
+}
+
 static void
 ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     ImsOperation *op = g_task_get_task_data (task);
     g_autoptr(GError) error = NULL;
-    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+    const gchar *str = query_with_peer (task, op->step) ?
+        mm_mtk_gen93_query_finish (modem, task, res, &op->inventory, &error) :
+        mm_base_modem_at_command_finish (modem, res, &error);
 
     if (error && !op->failure)
         op->failure = g_steal_pointer (&error);
@@ -706,7 +721,7 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
             break;
         case CHECK_ACTIVE:
         case REQUEST_ACTIVE:
-            if (!ims_idle_contexts (str))
+            if (mm_mtk_gen93_has_peer (task) ? (!str || *str) : !ims_idle_contexts (str))
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
                                                    "Active or unknown packet context");
             op->step = op->step == CHECK_ACTIVE ? LOCK_APN : REQUEST_CONTEXT;
@@ -862,7 +877,8 @@ ims_dispatch (GTask *task)
     guint timeout = 5;
 
     if (op->step < FIND_OWNED) {
-        if (!op->failure && (op->rejected || !ims_network_allowed (op->modem, op->allow_roaming) ||
+        if (!op->failure && (op->rejected || !mm_mtk_gen93_peer_current (op->modem, task) ||
+                             !ims_network_allowed (op->modem, op->allow_roaming) ||
                              g_cancellable_is_cancelled (g_task_get_cancellable (task))))
             op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
                                                "IMS setup interrupted");
@@ -924,6 +940,13 @@ ims_dispatch (GTask *task)
     default:
         break;
     }
+    if (query_with_peer (task, op->step)) {
+        gboolean first_poll = op->step == READ_CONTEXT && op->explicit_at &&
+                              !op->polls && !op->requested && ims_control_allowed (op);
+
+        mm_mtk_gen93_query_contexts (op->modem, task, first_poll, (GAsyncReadyCallback) ims_ready);
+        return;
+    }
     mm_base_modem_at_command (op->modem, command ? command : commands[op->step], timeout, FALSE,
                               (GAsyncReadyCallback) ims_ready, task);
 }
@@ -933,7 +956,7 @@ mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary, MMBearerP
 {
     ImsOperation *op;
 
-    if (!ims_profile_allowed (props) ||
+    if (!ims_profile_allowed (props) || (mm_mtk_gen93_has_peer (task) && !ims_at_selected (task)) ||
         !ims_network_allowed (modem, mm_bearer_properties_get_allow_roaming (props))) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                  "A dedicated IMS profile on an allowed LTE network is required");

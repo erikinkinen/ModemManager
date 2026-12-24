@@ -159,6 +159,18 @@ power_up_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
 static void
 power_down (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
 {
+    MMModemState state;
+
+    /* Setting a new initial EPS profile lowers radio power before the
+     * profile setter runs. Preserve established contexts at this point.
+     * Modem disable has its own deliberate disconnect sequence. */
+    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
+    if (state != MM_MODEM_STATE_DISABLING &&
+        (((MMModemMtkSoc *) self)->packet_mutation || state >= MM_MODEM_STATE_DISCONNECTING)) {
+        g_task_report_new_error (self, callback, data, power_down, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "Packet operation or bearer active");
+        return;
+    }
     mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=0", 30, FALSE, callback, data);
 }
 
@@ -233,21 +245,6 @@ set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferre
  * Serialize the entire operation on the modem's main context, including
  * APN unlock, rollback and IMS cleanup. A rejected task has no lease. */
 
-typedef struct {
-    gpointer source;
-    gboolean busy;
-} PeerCheck;
-
-static void
-check_peer (MMBaseBearer *bearer, gpointer data)
-{
-    PeerCheck *check = data;
-
-    if (bearer != check->source &&
-        mm_base_bearer_get_status (bearer) != MM_BEARER_STATUS_DISCONNECTED)
-        check->busy = TRUE;
-}
-
 static void
 release_mutation (gpointer data)
 {
@@ -264,20 +261,24 @@ gboolean
 mm_mtk_soc_begin_mutation (MMBaseModem *modem, GTask *task, gboolean require_idle)
 {
     MMModemMtkSoc *self = (MMModemMtkSoc *) modem;
-    PeerCheck check = { g_task_get_source_object (task), FALSE };
+    gboolean busy = self->packet_mutation;
 
     if (g_task_return_error_if_cancelled (task)) {
         g_object_unref (task);
         return FALSE;
     }
-    if (require_idle && !self->packet_mutation) {
-        g_autoptr(MMBearerList) list = NULL;
+    if (!busy && require_idle) {
+        gpointer source = g_task_get_source_object (task);
 
-        g_object_get (modem, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
-        if (list)
-            mm_bearer_list_foreach (list, check_peer, &check);
+        if (MM_IS_BASE_BEARER (source)) {
+            MMBearerProperties *props = mm_base_bearer_peek_config (source);
+
+            busy = !props || !mm_mtk_gen93_select_peer (modem, task, mm_mtk_gen93_is_ims_profile (props) ?
+                                                      MM_MTK_GEN93_ROLE_IMS : MM_MTK_GEN93_ROLE_DATA);
+        } else
+            busy = !mm_mtk_gen93_peer_current (modem, task);
     }
-    if (self->packet_mutation || check.busy) {
+    if (busy) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
                                  "Another packet operation or bearer is active");
         g_object_unref (task);
@@ -361,7 +362,7 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
     GTask *task = g_task_new (self, NULL, callback, data);
     PacketRequest *request;
 
-    if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (self), task, FALSE))
+    if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (self), task, TRUE))
         return;
     request = g_new0 (PacketRequest, 1);
 
@@ -483,6 +484,14 @@ messaging_iface_init (MMIfaceModemMessagingInterface *iface)
     iface->load_supported_storages_finish = load_supported_storages_finish;
 }
 
+/* The private IMS port is deliberately absent from the general data
+ * port list. Each primary has its own Linux netdev and transmit queue. */
+static MMBearerList *
+create_bearer_list (MMIfaceModem *self)
+{
+    return mm_bearer_list_new (2, 0);
+}
+
 static void
 modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
 {
@@ -495,6 +504,7 @@ modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
 static void
 modem_iface_init (MMIfaceModemInterface *iface)
 {
+    iface->create_bearer_list = create_bearer_list;
     iface->load_unlock_required = load_unlock_required;
     iface->load_unlock_required_finish = load_unlock_required_finish;
     iface->load_power_state = load_power_state;
