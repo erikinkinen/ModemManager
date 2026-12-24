@@ -55,6 +55,8 @@ typedef struct {
     gchar *apn;
     gboolean allow_roaming;
     gboolean initial;
+    gboolean mms;
+    gboolean empty_contexts;
     MMBearerAllowedAuth allowed_auth;
     gchar *ip;
     guint step;
@@ -353,6 +355,7 @@ static void
 profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     Activation *act = g_task_get_task_data (task);
+    const gchar *type = act->mms ? "mms" : "default";
     GError *error = NULL;
     g_autofree gchar *command = NULL;
 
@@ -391,7 +394,7 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         mm_port_serial_at_add_unsolicited_msg_handler (act->primary, act->event,
                                                        (MMPortSerialAtUnsolicitedMsgFn) pdn_activated,
                                                        act, NULL);
-        command = g_strdup_printf ("+EAPNACT=1,\"%s\",\"default\",0", act->apn);
+        command = g_strdup_printf ("+EAPNACT=1,\"%s\",\"%s\",0", act->apn, type);
         mm_base_modem_at_command (modem, command, 60, FALSE, (GAsyncReadyCallback) activated, task);
         return;
     }
@@ -401,9 +404,9 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         command = g_strdup_printf ("+EAPNSET=\"%s\",1,\"\",\"\"", act->apn);
         break;
     case PROFILE_OPTIONS:
-        command = g_strdup_printf ("+EAPNSET=\"%s\",2,\"type=default;protocol=IP;roaming_protocol=IP;"
+        command = g_strdup_printf ("+EAPNSET=\"%s\",2,\"type=%s;protocol=IP;roaming_protocol=IP;"
                                    "authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;"
-                                   "wait_time=0;bearer_bitmask=0;inactive_timer=0\"", act->apn);
+                                   "wait_time=0;bearer_bitmask=0;inactive_timer=0\"", act->apn, type);
         break;
     case PROFILE_UNLOCK:
         command = g_strdup ("+EAPNLOCK=0");
@@ -452,8 +455,8 @@ mm_mtk_gen93_is_ims_profile (MMBearerProperties *props)
            (apn && (!g_ascii_strcasecmp (apn, "ims") || !g_ascii_strncasecmp (apn, "ims.mnc", 7)));
 }
 
-/* Only an explicitly shared default/MMS profile may use the Internet
- * role for MMS. A dedicated service needs its own activation protocol. */
+/* MMS shares the ordinary CCMNI port. A dedicated MMS request must
+ * select the service explicitly and cannot select the initial APN. */
 static gboolean
 ordinary_profile (MMBearerProperties *props, gboolean initial)
 {
@@ -463,6 +466,15 @@ ordinary_profile (MMBearerProperties *props, gboolean initial)
 
     if (initial) {
         if (type & ~(MM_BEARER_APN_TYPE_INITIAL | MM_BEARER_APN_TYPE_DEFAULT))
+            return FALSE;
+    } else if (type == MM_BEARER_APN_TYPE_MMS) {
+        if (ip != MM_BEARER_IP_FAMILY_IPV4 ||
+            (auth != MM_BEARER_ALLOWED_AUTH_UNKNOWN && auth != MM_BEARER_ALLOWED_AUTH_NONE) ||
+            mm_bearer_properties_get_profile_name (props) || mm_bearer_properties_get_force (props) ||
+            mm_bearer_properties_get_multiplex (props) != MM_BEARER_MULTIPLEX_SUPPORT_UNKNOWN ||
+            mm_bearer_properties_get_access_type_preference (props) != MM_BEARER_ACCESS_TYPE_PREFERENCE_NONE ||
+            mm_bearer_properties_get_rm_protocol (props) != MM_MODEM_CDMA_RM_PROTOCOL_UNKNOWN ||
+            mm_bearer_properties_get_roaming_allowance (props) != MM_BEARER_ROAMING_ALLOWANCE_NONE)
             return FALSE;
     } else if (type != MM_BEARER_APN_TYPE_NONE &&
                type != MM_BEARER_APN_TYPE_DEFAULT &&
@@ -535,6 +547,74 @@ data_peer_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
                               (GAsyncReadyCallback) profile_ready, task);
 }
 
+/* Gen93 keys both profile writes by APN. The first entry cannot be
+ * safely reused for a different service under the same name. */
+typedef struct {
+    MMBaseBearer *bearer;
+    const gchar  *apn;
+    gboolean      conflict;
+} MmsProfile;
+
+static void
+check_mms_apn (MMBaseBearer *other, gpointer data)
+{
+    MmsProfile *profile = data;
+    MMBearerProperties *props;
+    const gchar *apn;
+
+    if (other == profile->bearer)
+        return;
+    props = mm_base_bearer_peek_config (other);
+    apn = props ? mm_bearer_properties_get_apn (props) : NULL;
+    if (!apn || !*apn || mm_mtk_soc_apn_matches (profile->apn, apn) ||
+        mm_mtk_soc_apn_matches (apn, profile->apn))
+        profile->conflict = TRUE;
+}
+
+static gboolean
+mms_apn_available (MMBroadbandModem *modem, MMBroadbandBearer *bearer, const gchar *apn)
+{
+    const gchar *initial = ((MMModemMtkSoc *) modem)->initial_apn;
+    g_autoptr(MMBearerList) list = NULL;
+    MmsProfile profile = { MM_BASE_BEARER (bearer), apn, FALSE };
+
+    g_object_get (modem, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
+    if (!list || mm_mtk_soc_apn_matches (initial, apn) || mm_mtk_soc_apn_matches (apn, initial))
+        return FALSE;
+    mm_bearer_list_foreach (list, check_mms_apn, &profile);
+    return !profile.conflict;
+}
+
+/* With IMS up, data_peer_ready already verifies the full active set.
+ * Otherwise require an empty set before touching the MMS profile. */
+static void
+mms_idle_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    Activation *act = g_task_get_task_data (task);
+    g_autoptr(MMMtkGen93Inventory) inventory = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *str = mm_base_modem_at_command_finish (modem, res, &error);
+
+    if (!error && str && mm_mtk_gen93_peer_current (modem, task) &&
+        network_allowed (modem, act) && !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+        if (!act->empty_contexts && !*str) {
+            act->empty_contexts = TRUE;
+            mm_base_modem_at_command (modem, "+CGACT?", 5, FALSE, (GAsyncReadyCallback) mms_idle_ready, task);
+            return;
+        }
+        if (act->empty_contexts && *str)
+            inventory = mm_mtk_gen93_inventory_parse ("", str);
+        if (inventory && mm_mtk_gen93_match_contexts (modem, task, inventory, FALSE)) {
+            mm_base_modem_at_command (modem, "+EAPNLOCK=1", 10, FALSE, (GAsyncReadyCallback) profile_ready, task);
+            return;
+        }
+    }
+    if (!error)
+        error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "Cannot confirm idle MMS data port");
+    g_task_return_error (task, g_steal_pointer (&error));
+    g_object_unref (task);
+}
+
 static void
 connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *primary,
               MMPortSerialAt *secondary, GCancellable *cancellable,
@@ -559,6 +639,12 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     }
     act = g_new0 (Activation, 1);
     g_task_set_task_data (task, act, (GDestroyNotify) activation_free);
+    act->mms = mm_bearer_properties_get_apn_type (props) == MM_BEARER_APN_TYPE_MMS;
+    if (act->mms && !mms_apn_available (modem, self, apn)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "MMS requires a distinct APN");
+        g_object_unref (task);
+        return;
+    }
     act->port = mm_base_modem_get_best_data_port (MM_BASE_MODEM (modem), MM_PORT_TYPE_NET);
     act->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
     if (!act->port || !network_allowed (MM_BASE_MODEM (modem), act)) {
@@ -571,6 +657,11 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     act->primary = g_object_ref (primary);
     if (mm_mtk_gen93_has_peer (task)) {
         mm_mtk_gen93_query_contexts (MM_BASE_MODEM (modem), task, FALSE, (GAsyncReadyCallback) data_peer_ready);
+        return;
+    }
+    if (act->mms) {
+        mm_base_modem_at_command (MM_BASE_MODEM (modem), "+CGCONTRDP", 5, FALSE,
+                                  (GAsyncReadyCallback) mms_idle_ready, task);
         return;
     }
     mm_base_modem_at_command (MM_BASE_MODEM (modem), "+EAPNLOCK=1", 10, FALSE,
