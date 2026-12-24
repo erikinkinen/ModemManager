@@ -22,11 +22,13 @@
 #include "mm-modem-mtk-soc-private.h"
 #include "mm-mtk-gen93-bearer.h"
 #include "mm-mtk-gen93.h"
+#include "mm-mtk-gen93-release.h"
 #include "mm-mtk-soc-eaic.h"
 #include "mm-mtk-soc-card.h"
 #include "mm-mtk-gen93-ims.h"
 #include "mm-mt6293.h"
 #include "mm-base-modem-at.h"
+#include "mm-bearer-list.h"
 #include "mm-broadband-bearer.h"
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
@@ -227,6 +229,65 @@ set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferre
     mm_base_modem_at_command (MM_BASE_MODEM (self), command, 30, FALSE, callback, data);
 }
 
+/* Simple.Connect and direct Bearer.Connect can enter independently.
+ * Serialize the entire operation on the modem's main context, including
+ * APN unlock, rollback and IMS cleanup. A rejected task has no lease. */
+
+typedef struct {
+    gpointer source;
+    gboolean busy;
+} PeerCheck;
+
+static void
+check_peer (MMBaseBearer *bearer, gpointer data)
+{
+    PeerCheck *check = data;
+
+    if (bearer != check->source &&
+        mm_base_bearer_get_status (bearer) != MM_BEARER_STATUS_DISCONNECTED)
+        check->busy = TRUE;
+}
+
+static void
+release_mutation (gpointer data)
+{
+    MMModemMtkSoc *self = data;
+
+    self->packet_mutation = FALSE;
+    g_object_unref (self);
+}
+
+/* Takes ownership of the task on failure. Finish releases the lease
+ * before the next operation can start. Dropping an uncollected result
+ * also releases it without touching the task's operation-specific data. */
+gboolean
+mm_mtk_soc_begin_mutation (MMBaseModem *modem, GTask *task, gboolean require_idle)
+{
+    MMModemMtkSoc *self = (MMModemMtkSoc *) modem;
+    PeerCheck check = { g_task_get_source_object (task), FALSE };
+
+    if (g_task_return_error_if_cancelled (task)) {
+        g_object_unref (task);
+        return FALSE;
+    }
+    if (require_idle && !self->packet_mutation) {
+        g_autoptr(MMBearerList) list = NULL;
+
+        g_object_get (modem, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
+        if (list)
+            mm_bearer_list_foreach (list, check_peer, &check);
+    }
+    if (self->packet_mutation || check.busy) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "Another packet operation or bearer is active");
+        g_object_unref (task);
+        return FALSE;
+    }
+    self->packet_mutation = TRUE;
+    g_object_set_data_full (G_OBJECT (task), MM_MTK_SOC_MUTATION_MODEM, g_object_ref (self), release_mutation);
+    return TRUE;
+}
+
 typedef struct {
     MMModem3gppPacketServiceState expected;
     gint64 deadline;
@@ -298,7 +359,11 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
     };
 
     GTask *task = g_task_new (self, NULL, callback, data);
-    PacketRequest *request = g_new0 (PacketRequest, 1);
+    PacketRequest *request;
+
+    if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (self), task, FALSE))
+        return;
+    request = g_new0 (PacketRequest, 1);
 
     request->expected = state;
     request->deadline = g_get_monotonic_time () + 40 * G_USEC_PER_SEC;
@@ -311,6 +376,7 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
 static gboolean
 request_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
 {
+    g_object_set_data (G_OBJECT (res), MM_MTK_SOC_MUTATION_MODEM, NULL);
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 

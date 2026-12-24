@@ -357,6 +357,8 @@ test_apn (void)
     g_assert_false (mm_mtk_soc_apn_matches ("ims", "ims.mnc001.mcc001.gprs\n"));
 }
 
+void register_inventory_tests (void);
+
 static void
 test_platform (void)
 {
@@ -379,6 +381,7 @@ main (int argc, char **argv)
 {
     g_test_init (&argc, &argv, NULL);
     g_test_add_func ("/mtk-soc/platform", test_platform);
+    register_inventory_tests ();
     g_test_add_func ("/mtk-soc/network/modes", test_modes);
     g_test_add_func ("/mtk-soc/network/invalid-modes", test_invalid_modes);
     g_test_add_func ("/mtk-soc/network/profile-apn", test_profile_apn);

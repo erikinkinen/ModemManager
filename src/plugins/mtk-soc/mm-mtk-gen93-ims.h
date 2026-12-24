@@ -22,8 +22,9 @@
 /* Both entry points take ownership of the broadband bearer's task. */
 void mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary,
                             MMBearerProperties *props, GTask *task);
-void mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task);
+void mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task, MMPort *port, guint cid);
 
+gboolean mm_mtk_gen93_ims_owns (MMBaseModem *modem, GObject *bearer, gboolean rollback);
 gboolean mm_mtk_gen93_ims_active (MMBaseModem *modem);
 
 #endif

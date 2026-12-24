@@ -21,8 +21,13 @@
 typedef struct {
     MMBroadbandModem parent;
     gboolean sim_initialized;
+    gboolean packet_mutation;
     gchar *initial_apn;
     MMBearerAllowedAuth initial_auth;
 } MMModemMtkSoc;
+
+#define MM_MTK_SOC_MUTATION_MODEM "mtk-soc-packet-mutation"
+
+gboolean mm_mtk_soc_begin_mutation (MMBaseModem *modem, GTask *task, gboolean require_idle);
 
 #endif

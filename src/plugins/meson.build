@@ -790,6 +790,8 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-modem-mtk-soc.c',
     'mtk-soc/mm-mtk-gen93.c',
     'mtk-soc/mm-mtk-soc-network.c',
+    'mtk-soc/mm-mtk-gen93-inventory.c',
+    'mtk-soc/mm-mtk-gen93-release.c',
     'mtk-soc/mm-mtk-gen93-fs.c',
     'mtk-soc/mm-mt6293-session.c',
     'mtk-soc/mm-mtk-gen93-ims.c',
@@ -805,10 +807,12 @@ if plugins_options['mtk-soc']
     'test': {
       'sources': files(
         'mtk-soc/tests/test-voice.c',
+        'mtk-soc/tests/test-inventory.c',
         'mtk-soc/mm-mtk-soc-voice.c',
         'mtk-soc/mm-mtk-gen93-fs.c',
         'mtk-soc/mm-mtk-gen93.c',
         'mtk-soc/mm-mtk-soc-network.c',
+        'mtk-soc/mm-mtk-gen93-inventory.c',
       ),
       'include_directories': mtk_soc_inc,
       'dependencies': [glib_deps, include_dep],
