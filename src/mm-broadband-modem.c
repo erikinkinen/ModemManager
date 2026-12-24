@@ -8535,7 +8535,7 @@ ccwa_received (MMPortSerialAt   *port,
     call_info.state     = MM_CALL_STATE_WAITING;
     call_info.number    = mm_get_string_unquoted_from_match_info (info, 1);
 
-    mm_obj_dbg (self, "call waiting (%s)", call_info.number);
+    mm_obj_dbg (self, "call waiting (%s)", mm_log_str_personal_info (call_info.number));
     mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (self), &call_info);
 
     g_free (call_info.number);
@@ -8623,7 +8623,7 @@ clip_received (MMPortSerialAt   *port,
     call_info.state     = MM_CALL_STATE_RINGING_IN;
     call_info.number    = mm_get_string_unquoted_from_match_info (info, 1);
 
-    mm_obj_dbg (self, "ringing (%s)", call_info.number);
+    mm_obj_dbg (self, "ringing (%s)", mm_log_str_personal_info (call_info.number));
     mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (self), &call_info);
 
     g_free (call_info.number);
