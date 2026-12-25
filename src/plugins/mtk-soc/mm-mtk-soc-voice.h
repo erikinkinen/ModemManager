@@ -50,6 +50,7 @@ typedef struct {
 } MMMtkSocVoice;
 
 GRegex   *mm_mtk_soc_voice_eaic_regex (void);
+gboolean  mm_mtk_soc_voice_parse_progress_mask (const gchar *response, guint *mask);
 gboolean  mm_mtk_soc_voice_parse_eaic (GMatchInfo *info, guint *index, guint *sequence);
 gboolean  mm_mtk_soc_voice_parse_incoming (const gchar *response, guint *index, gboolean *active);
 GRegex   *mm_mtk_soc_voice_event_regex (void);

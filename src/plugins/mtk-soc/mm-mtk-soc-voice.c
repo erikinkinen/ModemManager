@@ -32,6 +32,21 @@ number (const gchar *str, guint max, guint *out)
     return TRUE;
 }
 
+gboolean
+mm_mtk_soc_voice_parse_progress_mask (const gchar *response, guint *mask)
+{
+    if (!response || !g_str_has_prefix (response, "+ECPI:"))
+        return FALSE;
+    response += strlen ("+ECPI:");
+    response += strspn (response, " \t");
+    /* Some firmware prints an all-ones mask as a signed integer. */
+    if (g_str_equal (response, "-1")) {
+        *mask = G_MAXUINT32;
+        return TRUE;
+    }
+    return number (response, G_MAXUINT32, mask);
+}
+
 GRegex *
 mm_mtk_soc_voice_eaic_regex (void)
 {

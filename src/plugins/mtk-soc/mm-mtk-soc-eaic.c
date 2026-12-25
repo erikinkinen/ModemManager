@@ -13,7 +13,7 @@
  * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
  */
 
-/* MediaTek SoC modem incoming call indications. */
+/* MediaTek SoC modem call progress and incoming call indications. */
 
 #include <config.h>
 #include <string.h>
@@ -36,10 +36,11 @@ typedef struct {
 } EaicSlot;
 
 typedef struct {
-    GWeakRef modem;
-    EaicSlot slots[7];
-    gboolean enabled;
-    gboolean restore;
+    GWeakRef        modem;
+    EaicSlot        slots[7];
+    gboolean        enabled;
+    gboolean        restore;
+    MMPortSerialAt *restore_progress;
 } EaicHandler;
 
 typedef struct {
@@ -56,6 +57,7 @@ static void
 eaic_handler_free (EaicHandler *handler)
 {
     g_weak_ref_clear (&handler->modem);
+    g_clear_object (&handler->restore_progress);
     g_free (handler);
 }
 
@@ -187,6 +189,14 @@ mm_mtk_soc_eaic_setup_port (MMBaseModem *modem)
     mm_port_serial_at_add_unsolicited_msg_handler (port, regex,
                                                    eaic_received,
                                                    handler, NULL);
+
+    /* Drain progress indications on this subscription's notification
+     * channel. CLCC remains authoritative for call state. Leave the
+     * single-value +ECPI? response alone. */
+    g_clear_pointer (&regex, g_regex_unref);
+    regex = g_regex_new ("\\r\\n\\+ECPI: *[0-9]+ *,[^\\r\\n]*\\r\\n",
+                         G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    mm_port_serial_at_add_unsolicited_msg_handler (port, regex, NULL, NULL, NULL);
 }
 
 /* Mode 3 may report CRING on a fresh radio session while CLCC remains
@@ -195,14 +205,29 @@ mm_mtk_soc_eaic_setup_port (MMBaseModem *modem)
  * handlers intact. Only restore a mode we changed on this port. */
 static MMIfaceModemVoiceInterface *parent_voice;
 
+typedef struct {
+    MMPortSerialAt *primary;
+    MMPortSerialAt *voice;
+} EventsContext;
+
+static void
+events_context_free (EventsContext *ctx)
+{
+    g_clear_object (&ctx->primary);
+    g_clear_object (&ctx->voice);
+    g_free (ctx);
+}
+
 static GTask *
 events_task_new (MMIfaceModemVoice *self, GAsyncReadyCallback callback, gpointer data)
 {
     GTask *task = g_task_new (self, NULL, callback, data);
-    MMPortSerialAt *port = mm_base_modem_get_port_primary (MM_BASE_MODEM (self));
+    EventsContext *ctx = g_new0 (EventsContext, 1);
 
-    if (port)
-        g_task_set_task_data (task, port, g_object_unref);
+    ctx->primary = mm_base_modem_get_port_primary (MM_BASE_MODEM (self));
+    if (mm_mtk_soc_radio_enabled ())
+        g_set_object (&ctx->voice, mm_mtk_soc_slots_voice (MM_BASE_MODEM (self)));
+    g_task_set_task_data (task, ctx, (GDestroyNotify) events_context_free);
     return task;
 }
 
@@ -210,7 +235,8 @@ static EaicHandler *
 get_handler (GTask *task)
 {
     MMBaseModem *modem = g_task_get_source_object (task);
-    MMPortSerialAt *port = g_task_get_task_data (task);
+    EventsContext *ctx = g_task_get_task_data (task);
+    MMPortSerialAt *port = ctx->primary;
     EaicHandler *handler;
     g_autoptr(MMBaseModem) owner = NULL;
 
@@ -318,6 +344,116 @@ mode_read (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
+configure_incoming (GTask *task)
+{
+    MMBaseModem *modem = g_task_get_source_object (task);
+    EaicHandler *handler = get_handler (task);
+
+    if (g_async_result_is_tagged (G_ASYNC_RESULT (task), enable_done)) {
+        if (handler)
+            mm_base_modem_at_command (modem, "+EAIC?", 3, FALSE,
+                                      (GAsyncReadyCallback) mode_read, task);
+        else
+            enable_done (task);
+    } else if (handler && handler->restore)
+        mm_base_modem_at_command (modem, "+EAIC=3", 3, FALSE,
+                                  (GAsyncReadyCallback) mode_restored, task);
+    else
+        disable_parent (task);
+}
+
+/* With progress reporting off, the MediaTek SoC modem can reject a second ATD with
+ * CME 100 even after CHUP succeeded and CLCC was empty. Enable the full
+ * progress mask on the common voice port of each subscription. */
+static gboolean
+progress_current (gpointer data)
+{
+    GTask *task = data;
+    MMBaseModem *modem = g_task_get_source_object (task);
+    EventsContext *ctx = g_task_get_task_data (task);
+
+    return ctx->voice && get_handler (task) &&
+           !g_cancellable_is_cancelled (mm_base_modem_peek_cancellable (modem)) &&
+           ctx->voice == mm_mtk_soc_slots_voice (modem);
+}
+
+static void
+progress_command (GTask *task, const gchar *command, GAsyncReadyCallback callback)
+{
+    EventsContext *ctx = g_task_get_task_data (task);
+
+    mm_base_modem_at_command_guarded_on_port (g_task_get_source_object (task),
+                                              MM_IFACE_PORT_AT (ctx->voice),
+                                              command, 3, progress_current, task,
+                                              callback, task);
+}
+
+static void
+progress_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    const gchar *response;
+    gboolean enable = g_async_result_is_tagged (G_ASYNC_RESULT (task), enable_done);
+    guint mask;
+
+    response = mm_base_modem_at_command_finish (modem, res, NULL);
+    if (progress_current (task)) {
+        if (!mm_mtk_soc_voice_parse_progress_mask (response, &mask) ||
+            mask != (enable ? G_MAXUINT32 : 0))
+            mm_obj_warn (modem, "couldn't verify call progress reporting mode");
+        else if (!enable)
+            g_clear_object (&get_handler (task)->restore_progress);
+    }
+    configure_incoming (task);
+}
+
+static void
+progress_changed (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    /* A timed-out write may still have taken effect. */
+    mm_base_modem_at_command_finish (modem, res, NULL);
+    if (progress_current (task))
+        progress_command (task, "+ECPI?", (GAsyncReadyCallback) progress_checked);
+    else
+        configure_incoming (task);
+}
+
+static void
+progress_read (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    EventsContext *ctx = g_task_get_task_data (task);
+    const gchar *response;
+    guint mask;
+
+    response = mm_base_modem_at_command_finish (modem, res, NULL);
+    if (progress_current (task) &&
+        mm_mtk_soc_voice_parse_progress_mask (response, &mask) && !mask) {
+        g_set_object (&get_handler (task)->restore_progress, ctx->voice);
+        progress_command (task, "+ECPI=4294967295", (GAsyncReadyCallback) progress_changed);
+        return;
+    }
+    configure_incoming (task);
+}
+
+static void
+configure_progress (GTask *task)
+{
+    EventsContext *ctx = g_task_get_task_data (task);
+
+    if (progress_current (task)) {
+        if (g_async_result_is_tagged (G_ASYNC_RESULT (task), enable_done)) {
+            progress_command (task, "+ECPI?", (GAsyncReadyCallback) progress_read);
+            return;
+        }
+        /* Never reset a pre-existing mask or a replacement port. */
+        if (get_handler (task)->restore_progress == ctx->voice) {
+            progress_command (task, "+ECPI=0", (GAsyncReadyCallback) progress_changed);
+            return;
+        }
+    }
+    configure_incoming (task);
+}
+
+static void
 parent_enabled (MMIfaceModemVoice *self, GAsyncResult *res, GTask *task)
 {
     GError *error = NULL;
@@ -327,12 +463,7 @@ parent_enabled (MMIfaceModemVoice *self, GAsyncResult *res, GTask *task)
         g_object_unref (task);
         return;
     }
-    if (!get_handler (task)) {
-        enable_done (task);
-        return;
-    }
-    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EAIC?", 3, FALSE,
-                              (GAsyncReadyCallback) mode_read, task);
+    configure_progress (task);
 }
 
 static void
@@ -347,16 +478,7 @@ enable_events (MMIfaceModemVoice *self, GAsyncReadyCallback callback, gpointer d
 static void
 disable_events (MMIfaceModemVoice *self, GAsyncReadyCallback callback, gpointer data)
 {
-    GTask *task = events_task_new (self, callback, data);
-    EaicHandler *handler;
-
-    handler = get_handler (task);
-    if (handler && handler->restore) {
-        mm_base_modem_at_command (MM_BASE_MODEM (self), "+EAIC=3", 3, FALSE,
-                                  (GAsyncReadyCallback) mode_restored, task);
-        return;
-    }
-    disable_parent (task);
+    configure_progress (events_task_new (self, callback, data));
 }
 
 static gboolean

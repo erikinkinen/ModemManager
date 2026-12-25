@@ -45,6 +45,28 @@ event (MMMtkSocVoice *state, const gchar *text)
 }
 
 static void
+test_progress_mask (void)
+{
+    const gchar *invalid[] = {
+        NULL, "", "0", "+ECPI:", "+ECPI: -2", "+ECPI: 4294967296",
+        "+ECPI: 1,133", "+ECPI: 0,1", "+ECPI: 0\r\n+ECPI: 1", "+ECPI: 0x0",
+    };
+    guint mask;
+    guint i;
+
+    g_assert_true (mm_mtk_soc_voice_parse_progress_mask ("+ECPI: 0", &mask));
+    g_assert_cmpuint (mask, ==, 0);
+    g_assert_true (mm_mtk_soc_voice_parse_progress_mask ("+ECPI:\t17", &mask));
+    g_assert_cmpuint (mask, ==, 17);
+    g_assert_true (mm_mtk_soc_voice_parse_progress_mask ("+ECPI: 4294967295", &mask));
+    g_assert_cmpuint (mask, ==, G_MAXUINT32);
+    g_assert_true (mm_mtk_soc_voice_parse_progress_mask ("+ECPI:-1", &mask));
+    g_assert_cmpuint (mask, ==, G_MAXUINT32);
+    for (i = 0; i < G_N_ELEMENTS (invalid); i++)
+        g_assert_false (mm_mtk_soc_voice_parse_progress_mask (invalid[i], &mask));
+}
+
+static void
 test_eaic (void)
 {
     static const gchar *invalid[] = {
@@ -399,6 +421,7 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);
+    g_test_add_func ("/mtk-soc/voice/progress-mask", test_progress_mask);
     g_test_add_func ("/mtk-soc/voice/eaic", test_eaic);
     g_test_add_func ("/mtk-soc/voice/incoming", test_incoming);
     g_test_add_func ("/mtk-soc/voice/modify", test_modify);
