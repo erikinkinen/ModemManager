@@ -3191,6 +3191,8 @@ interface_enabling_step (GTask *task)
         /* fall through */
 
     case ENABLING_STEP_LAST:
+        if (MM_IFACE_MODEM_3GPP_GET_IFACE (self)->poll_registration)
+            periodic_registration_check_enable (self);
         /* We are done without errors! */
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);

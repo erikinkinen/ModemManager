@@ -280,6 +280,11 @@ struct _MMIfaceModem3gppInterface {
     gboolean (*set_carrier_lock_finish) (MMIfaceModem3gpp    *self,
                                          GAsyncResult        *res,
                                          GError             **error);
+
+    /* Some ports acknowledge registration notifications but do not
+     * deliver them reliably. Retain the periodic checks in that case. */
+    gboolean poll_registration;
+
 };
 
 /* Initialize Modem 3GPP interface (async) */
