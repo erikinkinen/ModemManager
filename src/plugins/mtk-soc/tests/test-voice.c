@@ -364,6 +364,17 @@ test_platform (void)
 {
     const gchar *soc[] = { "mt6763-md1", NULL };
     const gchar *other[] = { "mtk_t7xx", "unknown", NULL };
+    MMMtkSocMuxLayout layout = mm_mt6293_mux_layout;
+
+    g_assert_true (mm_mtk_soc_mux_layout_valid (&layout));
+    layout.voice[1] = layout.commands[0];
+    g_assert_false (mm_mtk_soc_mux_layout_valid (&layout));
+    layout = mm_mt6293_mux_layout;
+    layout.power = 255;
+    g_assert_false (mm_mtk_soc_mux_layout_valid (&layout));
+    layout = mm_mt6293_mux_layout;
+    layout.n_channels--;
+    g_assert_false (mm_mtk_soc_mux_layout_valid (&layout));
 
     g_assert_true (mm_mt6293_matches (soc));
     g_assert_false (mm_mt6293_matches (other));

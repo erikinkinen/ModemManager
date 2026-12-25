@@ -18,6 +18,8 @@
 
 #include <glib.h>
 
+#include "mm-mtk-soc-mux.h"
+
 /* Bind only the verified platform driver. Marketing names and firmware
  * identification strings cannot select the MD1 control ABI. */
 #define MM_MT6293_DRIVER      "mt6763-md1"
@@ -32,5 +34,7 @@ mm_mt6293_matches (const gchar **drivers)
 
 #define MM_MT6293_IMS_DEVICE "ccmni-ims0"
 #define MM_MT6293_IMS_DIR    "/run/mt6293-ims"
+
+extern const MMMtkSocMuxLayout mm_mt6293_mux_layout;
 
 #endif
