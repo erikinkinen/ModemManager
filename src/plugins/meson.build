@@ -792,6 +792,8 @@ if plugins_options['mtk-soc']
     'mtk-soc/cmux.c',
     'mtk-soc/mm-mtk-soc-mux.c',
     'mtk-soc/mm-mtk-soc-mux-port.c',
+    'mtk-soc/mm-mtk-soc-radio.c',
+    'mtk-soc/mm-mtk-soc-slots.c',
     'mtk-soc/mm-mtk-gen93.c',
     'mtk-soc/mm-mtk-soc-network.c',
     'mtk-soc/mm-mtk-gen93-inventory.c',

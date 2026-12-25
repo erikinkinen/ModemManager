@@ -22,6 +22,8 @@
 #include "mm-modem-mtk-soc-private.h"
 #include "mm-mtk-gen93-bearer.h"
 #include "mm-mtk-gen93.h"
+#include "mm-mtk-soc-radio.h"
+#include "mm-mtk-soc-slots.h"
 #include "mm-mtk-gen93-release.h"
 #include "mm-mtk-soc-eaic.h"
 #include "mm-mtk-soc-card.h"
@@ -83,6 +85,23 @@ load_unlock_required (MMIfaceModem *self, gboolean last, GCancellable *cancellab
 {
     GTask *task = g_task_new (self, cancellable, callback, data);
 
+    if (mm_mtk_soc_radio_enabled ()) {
+        GError *error = NULL;
+
+        if (mm_mtk_soc_slots_empty (self)) {
+            g_task_return_new_error (task, MM_MOBILE_EQUIPMENT_ERROR,
+                                     MM_MOBILE_EQUIPMENT_ERROR_SIM_NOT_INSERTED,
+                                     "Both MediaTek SoC modem SIM slots are empty");
+            g_object_unref (task);
+            return;
+        }
+        if (!mm_mtk_soc_slots_require_primary (self, &error)) {
+            g_task_return_error (task, error);
+            g_object_unref (task);
+            return;
+        }
+        ((MMModemMtkSoc *) self)->sim_initialized = TRUE;
+    }
     /* Initial +CFUN: 0 leaves CPIN busy even with an empty slot. */
     if (!((MMModemMtkSoc *) self)->sim_initialized)
         mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN=1", 20, FALSE,
@@ -122,6 +141,50 @@ load_power_state_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
     return MM_MODEM_POWER_STATE_UNKNOWN;
 }
 
+static const MMBaseModemAtCommand packet_attach[] = {
+    { "+EDALLOW=1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
+    { "+EGTYPE=4", 30, FALSE, mm_base_modem_response_processor_no_result },
+    { NULL }
+};
+
+static void (*radio_power_up) (MMIfaceModem *, GAsyncReadyCallback, gpointer);
+static gboolean (*radio_power_up_finish) (MMIfaceModem *, GAsyncResult *, GError **);
+
+static void
+attach_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    mm_base_modem_at_sequence_finish (modem, res, NULL, &error);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+radio_ready (MMIfaceModem *self, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    if (!radio_power_up_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else if (!((MMModemMtkSoc *) self)->initial_apn)
+        g_task_return_boolean (task, TRUE);
+    else if (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE))
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "Lost MediaTek SoC modem initial attach subscription");
+    else {
+        /* EFUN is shared. Data permission and attachment belong to the
+         * selected bank even when LTE already reports packet service. */
+        mm_base_modem_at_sequence (MM_BASE_MODEM (self), packet_attach, NULL, NULL,
+                                   (GAsyncReadyCallback) attach_ready, task);
+        return;
+    }
+    g_object_unref (task);
+}
+
 static void
 power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
 {
@@ -136,6 +199,11 @@ power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
         { NULL }
     };
 
+    if (radio_power_up) {
+        radio_power_up (self, (GAsyncReadyCallback) radio_ready,
+                        g_task_new (self, mm_base_modem_peek_cancellable (MM_BASE_MODEM (self)), callback, data));
+        return;
+    }
     /* LTE registration needs packet service. Request it only after EFUN
      * succeeds and the client has selected an initial attach profile. */
     mm_base_modem_at_sequence (MM_BASE_MODEM (self),
@@ -148,6 +216,8 @@ power_up_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
 {
     GError *inner_error = NULL;
 
+    if (radio_power_up)
+        return g_task_propagate_boolean (G_TASK (res), error);
     mm_base_modem_at_sequence_finish (MM_BASE_MODEM (self), res, NULL, &inner_error);
     if (inner_error) {
         g_propagate_error (error, inner_error);
@@ -155,6 +225,9 @@ power_up_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
     }
     return TRUE;
 }
+
+/* Both transports must preserve the packet-operation interlock. */
+static void (*radio_power_down) (MMIfaceModem *, GAsyncReadyCallback, gpointer);
 
 static void
 power_down (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
@@ -171,7 +244,10 @@ power_down (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
                                  "Packet operation or bearer active");
         return;
     }
-    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=0", 30, FALSE, callback, data);
+    if (radio_power_down)
+        radio_power_down (self, callback, data);
+    else
+        mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=0", 30, FALSE, callback, data);
 }
 
 static gboolean
@@ -348,11 +424,6 @@ static void
 packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
               GAsyncReadyCallback callback, gpointer data)
 {
-    static const MMBaseModemAtCommand attach[] = {
-        { "+EDALLOW=1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
-        { "+EGTYPE=4", 30, FALSE, mm_base_modem_response_processor_no_result },
-        { NULL }
-    };
     static const MMBaseModemAtCommand detach[] = {
         { "+EGTYPE=5", 30, FALSE, mm_base_modem_response_processor_no_result_continue },
         { "+EDALLOW=0", 10, FALSE, mm_base_modem_response_processor_no_result },
@@ -362,6 +433,13 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
     GTask *task = g_task_new (self, NULL, callback, data);
     PacketRequest *request;
 
+    if (state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED &&
+        !mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "No exclusive MediaTek SoC modem packet interface for this profile");
+        g_object_unref (task);
+        return;
+    }
     if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (self), task, TRUE))
         return;
     request = g_new0 (PacketRequest, 1);
@@ -370,7 +448,7 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
     request->deadline = g_get_monotonic_time () + 40 * G_USEC_PER_SEC;
     g_task_set_task_data (task, request, g_free);
     mm_base_modem_at_sequence (MM_BASE_MODEM (self),
-                               state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED ? attach : detach,
+                               state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED ? packet_attach : detach,
                                NULL, NULL, (GAsyncReadyCallback) packet_requested, task);
 }
 
@@ -489,12 +567,15 @@ messaging_iface_init (MMIfaceModemMessagingInterface *iface)
 static MMBearerList *
 create_bearer_list (MMIfaceModem *self)
 {
+    if (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), FALSE))
+        return mm_bearer_list_new (0, 0);
     return mm_bearer_list_new (2, 0);
 }
 
 static void
 modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
 {
+    iface->poll_registration = mm_mtk_soc_radio_enabled ();
     iface->set_packet_service_state = packet_state;
     iface->set_packet_service_state_finish = request_finish;
     mm_mtk_gen93_setup_eps (iface);
@@ -511,7 +592,6 @@ modem_iface_init (MMIfaceModemInterface *iface)
     iface->load_power_state_finish = load_power_state_finish;
     iface->modem_power_up = power_up;
     iface->modem_power_up_finish = power_up_finish;
-    iface->modem_power_down = power_down;
     iface->modem_power_down_finish = command_finish;
     iface->load_supported_modes = load_supported_modes;
     iface->load_supported_modes_finish = load_supported_modes_finish;
@@ -520,19 +600,39 @@ modem_iface_init (MMIfaceModemInterface *iface)
     iface->set_current_modes = set_current_modes;
     iface->set_current_modes_finish = command_finish;
     mm_mtk_gen93_setup_bearer (iface);
+    if (mm_mtk_soc_radio_enabled ()) {
+        mm_mtk_soc_radio_iface_init (iface);
+        radio_power_up = iface->modem_power_up;
+        radio_power_up_finish = iface->modem_power_up_finish;
+        iface->modem_power_up = power_up;
+        iface->modem_power_up_finish = power_up_finish;
+        radio_power_down = iface->modem_power_down;
+        mm_mtk_soc_slots_iface_init (iface);
+    }
+    iface->modem_power_down = power_down;
 }
 
 static void
 setup_ports (MMBroadbandModem *self)
 {
     MM_BROADBAND_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->setup_ports (self);
-    mm_mtk_soc_card_init (MM_BASE_MODEM (self), MM_MT6293_IMS_DIR, mm_mtk_gen93_ims_active);
+    if (mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), FALSE))
+        mm_mtk_soc_card_init (MM_BASE_MODEM (self), MM_MT6293_IMS_DIR, mm_mtk_gen93_ims_active);
     mm_mtk_soc_eaic_setup_port (MM_BASE_MODEM (self));
+}
+
+static MMPort *
+create_wwan_port (MMBaseModem *modem, const gchar *name, MMPortType type)
+{
+    if (type == MM_PORT_TYPE_AT && mm_mtk_soc_radio_enabled ())
+        return mm_mtk_soc_slots_create_primary (modem, NULL);
+    return MM_BASE_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->create_wwan_port (modem, name, type);
 }
 
 static void
 finalize (GObject *object)
 {
+    mm_mtk_soc_slots_revoke (MM_BASE_MODEM (object));
     g_free (((MMModemMtkSoc *) object)->initial_apn);
     G_OBJECT_CLASS (mm_modem_mtk_soc_parent_class)->finalize (object);
 }
@@ -541,6 +641,7 @@ static void
 mm_modem_mtk_soc_class_init (MMModemMtkSocClass *klass)
 {
     G_OBJECT_CLASS (klass)->finalize = finalize;
+    MM_BASE_MODEM_CLASS (klass)->create_wwan_port = create_wwan_port;
     MM_BROADBAND_MODEM_CLASS (klass)->setup_ports = setup_ports;
 }
 

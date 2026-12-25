@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "mm-mtk-soc-card.h"
+#include "mm-mtk-soc-slots.h"
 #include "mm-base-modem-at.h"
 #include "mm-iface-modem.h"
 #include "mm-modem-helpers.h"
@@ -272,7 +273,8 @@ card_allowed (Card *card)
 {
     MMModemState state;
 
-    if (!mm_base_modem_get_valid (card->modem) || card->uncertain)
+    if (!mm_base_modem_get_valid (card->modem) || card->uncertain ||
+        !mm_mtk_soc_slots_exclusive (card->modem, TRUE))
         return FALSE;
     g_object_get (card->modem, MM_IFACE_MODEM_STATE, &state, NULL);
     if (card->transfer.request[0] == USIM_AUTH)

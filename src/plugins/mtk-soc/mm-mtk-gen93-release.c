@@ -18,6 +18,8 @@
 
 #include "mm-mtk-gen93.h"
 #include "mm-mtk-gen93-release.h"
+#include "mm-mtk-soc-radio.h"
+#include "mm-mtk-soc-slots.h"
 #include "mm-mtk-gen93-ims.h"
 #include "mm-base-modem-at.h"
 #include "mm-bearer-list.h"
@@ -413,9 +415,19 @@ release_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         break;
     case CLOSE_INTERFACE:
         goto done;
+    default:
+        goto fail;
     }
     r->step++;
-    if (command)
+    if (command && r->step == CLOSE_INTERFACE && g_str_has_prefix (command, "+EIF=") &&
+        mm_mtk_soc_radio_enabled ()) {
+        MMPortSerialAt *net = mm_mtk_soc_slots_network (modem);
+
+        if (!net)
+            goto fail;
+        mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (net), command, 10,
+                                                  authorize_write, task, (GAsyncReadyCallback) release_ready, task);
+    } else if (command)
         mm_base_modem_at_command_guarded (modem, command, r->step == RELEASE_PRIMARY ? 30 : 10,
                                           authorize_write, task, (GAsyncReadyCallback) release_ready, task);
     else

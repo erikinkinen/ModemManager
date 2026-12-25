@@ -24,10 +24,14 @@
 #include "mm-call-mtk-soc.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
+#include "mm-mtk-soc-radio.h"
+#include "mm-mtk-soc-slots.h"
 #include "mm-mtk-soc-voice.h"
 
 typedef struct {
     MMCallAt  parent;
+    gboolean  preparing_dial;
+    gboolean  dial_pending;
     gboolean  answer_requested;
     gboolean  answer_pending;
     GTask    *pending_hangup;
@@ -121,12 +125,27 @@ dial_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     g_object_unref (task);
 }
 
+static void dispatch_hangup (GTask *task, gboolean answered_call);
+
 static void
 dial_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
+    MMCallMtkSoc *self = g_task_get_source_object (task);
     GError *error = NULL;
     const gchar *response = mm_base_modem_at_command_finish (modem, res, &error);
 
+    self->dial_pending = FALSE;
+    if (self->pending_hangup) {
+        GTask *hangup = g_steal_pointer (&self->pending_hangup);
+
+        /* A rejected pre-write check means ATD never left the queue.
+         * Otherwise the modem may already have originated the call. */
+        if (g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED)) {
+            g_task_return_boolean (hangup, TRUE);
+            g_object_unref (hangup);
+        } else
+            dispatch_hangup (hangup, FALSE);
+    }
     if (g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT)) {
         g_clear_error (&error);
         mm_base_modem_at_command (modem, "+CLCC", 4, FALSE,
@@ -143,6 +162,49 @@ dial_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     g_object_unref (task);
 }
 
+/* The common call handler has its own port on each multiplexed bank.
+ * Bind both writes to the original port and recheck ownership as the
+ * serial queue drains. Never redirect a pending dial to a new SIM. */
+static gboolean
+dial_current (gpointer data)
+{
+    GTask *task = data;
+    MMBaseCall *self = g_task_get_source_object (task);
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    if (((MMCallMtkSoc *) self)->pending_hangup ||
+        g_cancellable_is_cancelled (g_task_get_cancellable (task)) ||
+        mm_base_call_get_state (self) != MM_CALL_STATE_DIALING)
+        return FALSE;
+    g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    return single_call (modem, self) &&
+           mm_mtk_soc_slots_voice (modem) == g_task_get_task_data (task);
+}
+
+static void
+dial_mode_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    MMBaseCall *self = g_task_get_source_object (task);
+    g_autofree gchar *command = NULL;
+    GError *error = NULL;
+    const gchar *response = mm_base_modem_at_command_finish (modem, res, &error);
+
+    ((MMCallMtkSoc *) self)->preparing_dial = FALSE;
+    if (!error && (!dial_current (task) || (response && *response)))
+        error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                     "MediaTek SoC modem voice setup interrupted");
+    if (error) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    command = g_strdup_printf ("ATD%s;", mm_gdbus_call_get_number (MM_GDBUS_CALL (self)));
+    ((MMCallMtkSoc *) self)->dial_pending = TRUE;
+    mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (g_task_get_task_data (task)),
+                                              command, 12, dial_current, task,
+                                              (GAsyncReadyCallback) dial_ready, task);
+}
+
 static void
 start_call (MMBaseCall *self, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer data)
 {
@@ -150,9 +212,25 @@ start_call (MMBaseCall *self, GCancellable *cancellable, GAsyncReadyCallback cal
     g_autofree gchar *command = NULL;
     MMIfacePortAt *port;
     GError *error = NULL;
-    GTask *task = g_task_new (self, NULL, callback, data);
+    GTask *task = g_task_new (self, mm_mtk_soc_radio_enabled () ? cancellable : NULL, callback, data);
 
     g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    if (mm_mtk_soc_radio_enabled ()) {
+        MMPortSerialAt *voice = mm_mtk_soc_slots_voice (modem);
+
+        if (!voice) {
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                     "No MediaTek SoC modem voice channel for this subscription");
+            g_object_unref (task);
+            return;
+        }
+        g_task_set_task_data (task, g_object_ref (voice), g_object_unref);
+        ((MMCallMtkSoc *) self)->preparing_dial = TRUE;
+        mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (voice),
+                                                  "+EVADSMOD=5,0", 3, dial_current, task,
+                                                  (GAsyncReadyCallback) dial_mode_ready, task);
+        return;
+    }
     port = mm_base_modem_peek_best_at_port (modem, &error);
     if (!port) {
         g_task_return_error (task, error);
@@ -180,7 +258,6 @@ answer_context_free (AnswerContext *ctx)
     g_free (ctx);
 }
 
-static void dispatch_hangup (GTask *task, gboolean answered_call);
 static gboolean check_answer (GTask *task);
 
 static void
@@ -435,7 +512,12 @@ hangup_call (MMBaseCall *self, GAsyncReadyCallback callback, gpointer data)
     MMCallMtkSoc *call = (MMCallMtkSoc *) self;
     GTask *task = g_task_new (self, NULL, callback, data);
 
-    if (!call->answer_pending)
+    if (call->preparing_dial) {
+        /* No ATD has been submitted. A group release could affect a
+         * different call while the setup command is still outstanding. */
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+    } else if (!call->answer_pending && !call->dial_pending)
         dispatch_hangup (task, FALSE);
     else if (!call->pending_hangup)
         call->pending_hangup = task;

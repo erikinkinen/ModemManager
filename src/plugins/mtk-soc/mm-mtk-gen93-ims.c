@@ -27,6 +27,8 @@
 #include "mm-mtk-gen93.h"
 #include "mm-modem-mtk-soc.h"
 #include "mm-mtk-gen93-ims.h"
+#include "mm-mtk-soc-slots.h"
+#include "mm-mtk-soc-radio.h"
 #include "mm-mtk-gen93-inventory.h"
 #include "mm-mtk-gen93-release.h"
 #include "mm-mtk-soc-voice.h"
@@ -49,6 +51,7 @@
 #define IMS_CONTROL "/run/imsd/activate"
 
 typedef enum {
+    CONFIGURE_NETWORK,
     CHECK_REPORTING,
     CHECK_IDLE,
     CHECK_DOMAIN,
@@ -106,8 +109,8 @@ typedef struct {
     MMMtkGen93Inventory *inventory;
 } ImsOperation;
 
-static gboolean
-ims_profile_allowed (MMBearerProperties *props)
+gboolean
+mm_mtk_gen93_ims_profile_allowed (MMBearerProperties *props)
 {
     const gchar *apn = mm_bearer_properties_get_apn (props);
 
@@ -128,7 +131,8 @@ ims_network_allowed (MMBaseModem *modem, gboolean allow_roaming)
     g_object_get (modem,
                   MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &state,
                   MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
-    if (!skeleton || !mm_mtk_soc_registration_allowed (state, allow_roaming) ||
+    if (!skeleton || !mm_mtk_soc_slots_exclusive (modem, TRUE) ||
+        !mm_mtk_soc_registration_allowed (state, allow_roaming) ||
         mm_iface_modem_get_access_technologies (MM_IFACE_MODEM (modem)) != MM_MODEM_ACCESS_TECHNOLOGY_LTE)
         return FALSE;
     operator_code = mm_gdbus_modem3gpp_get_operator_code (MM_GDBUS_MODEM3GPP (skeleton));
@@ -674,6 +678,9 @@ ims_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         op->step++;
     } else if (!op->failure) {
         switch (op->step) {
+        case CONFIGURE_NETWORK:
+            op->step = CHECK_REPORTING;
+            break;
         case CHECK_REPORTING:
             if (!str || !g_regex_match_simple ("\\A\\+CIREG: *0, *0, *0\\z", str, 0, 0))
                 op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
@@ -888,6 +895,20 @@ ims_dispatch (GTask *task)
     /* Record ownership before each write. The modem may apply the
      * request even if the final OK never reaches the host. */
     switch (op->step) {
+    case CONFIGURE_NETWORK: {
+        MMPortSerialAt *net = mm_mtk_soc_slots_network (op->modem);
+
+        if (!net) {
+            op->failure = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                               "Missing MT6293 network agent");
+            op->step = DONE;
+            ims_dispatch (task);
+            return;
+        }
+        mm_base_modem_at_command_full (op->modem, MM_IFACE_PORT_AT (net), "+EIFCONFIG=3",
+                                       5, FALSE, FALSE, NULL, (GAsyncReadyCallback) ims_ready, task);
+        return;
+    }
     case LOCK_APN:
         op->locked = TRUE;
         break;
@@ -956,7 +977,8 @@ mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary, MMBearerP
 {
     ImsOperation *op;
 
-    if (!ims_profile_allowed (props) || (mm_mtk_gen93_has_peer (task) && !ims_at_selected (task)) ||
+    if (!mm_mtk_gen93_ims_profile_allowed (props) ||
+        ((mm_mtk_soc_radio_enabled () || mm_mtk_gen93_has_peer (task)) && !ims_at_selected (task)) ||
         !ims_network_allowed (modem, mm_bearer_properties_get_allow_roaming (props))) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                  "A dedicated IMS profile on an allowed LTE network is required");
@@ -976,7 +998,9 @@ mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary, MMBearerP
     op->transaction = G_MAXUINT;
     op->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
     op->explicit_at = ims_at_selected (task);
-    op->step = CHECK_REPORTING;
+    /* A live data peer already enabled interface notifications. */
+    op->step = mm_mtk_soc_radio_enabled () && !mm_mtk_gen93_has_peer (task) ?
+               CONFIGURE_NETWORK : CHECK_REPORTING;
     op->undo = DONE;
     g_task_set_check_cancellable (task, FALSE);
     g_task_set_task_data (task, op, (GDestroyNotify) ims_operation_free);
@@ -988,7 +1012,7 @@ mm_mtk_gen93_ims_owns (MMBaseModem *modem, GObject *bearer, gboolean rollback)
 {
     return g_object_get_data (G_OBJECT (modem), IMS_OWNER) == bearer &&
            g_object_get_data (bearer, IMS_SESSION) == (rollback ? NULL : modem) &&
-           ims_profile_allowed (mm_base_bearer_peek_config (MM_BASE_BEARER (bearer)));
+           mm_mtk_gen93_ims_profile_allowed (mm_base_bearer_peek_config (MM_BASE_BEARER (bearer)));
 }
 
 void

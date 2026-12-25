@@ -19,6 +19,8 @@
 #include <string.h>
 
 #include "mm-mtk-soc-eaic.h"
+#include "mm-mtk-soc-radio.h"
+#include "mm-mtk-soc-slots.h"
 #include "mm-mtk-soc-voice.h"
 #include "mm-base-modem-at.h"
 #include "mm-log-object.h"
@@ -43,6 +45,7 @@ typedef struct {
 typedef struct {
     MMBaseModem    *modem;
     MMPortSerialAt *port;
+    MMPortSerialAt *command;
     guint           index;
     EaicOffer       offer;
 } EaicReply;
@@ -73,6 +76,7 @@ eaic_reply_current (gpointer user_data)
     modem = g_weak_ref_get (&handler->modem);
     if (!modem || modem != reply->modem ||
         g_cancellable_is_cancelled (mm_base_modem_peek_cancellable (modem)) ||
+        (mm_mtk_soc_radio_enabled () && mm_mtk_soc_slots_voice (modem) != reply->command) ||
         mm_base_modem_peek_port_primary (modem) != reply->port ||
         mm_base_modem_peek_best_at_port (modem, NULL) != MM_IFACE_PORT_AT (reply->port))
         return FALSE;
@@ -96,6 +100,7 @@ eaic_reply_ready (MMBaseModem *modem, GAsyncResult *res, EaicReply *reply)
     else
         mm_obj_dbg (modem, "incoming indication response acknowledged");
     g_object_unref (reply->port);
+    g_object_unref (reply->command);
     g_object_unref (reply->modem);
     g_free (reply);
 }
@@ -109,6 +114,7 @@ eaic_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
     guint index, seq;
     gint64 now;
     EaicReply *reply;
+    MMPortSerialAt *command_port;
     EaicSlot *slot;
     EaicOffer *offer;
     guint i, unused;
@@ -123,6 +129,12 @@ eaic_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
     if (!mm_mtk_soc_voice_parse_eaic (info, &index, &seq))
         return;
 
+    /* A storage read on the primary port can outlast an incoming offer.
+     * The common voice channel belongs to the same subscription and
+     * can acknowledge it without waiting for the storage operation. */
+    command_port = mm_mtk_soc_radio_enabled () ? mm_mtk_soc_slots_voice (modem) : port;
+    if (!command_port)
+        return;
     now = g_get_monotonic_time ();
     /* A delayed duplicate of the previous sequence must not supersede
      * the new one. Do not evict an unexpired entry during a burst. */
@@ -143,6 +155,7 @@ eaic_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
     offer->sequence = seq;
     reply = g_new0 (EaicReply, 1);
     reply->port = g_object_ref (port);
+    reply->command = g_object_ref (command_port);
     reply->modem = g_object_ref (modem);
     reply->index = index;
     reply->offer = *offer;
@@ -150,8 +163,9 @@ eaic_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
     /* Allow the network offer to proceed to ringing. Only an explicit
      * user action on the resulting call may send ATA. */
     command = g_strdup_printf ("+EAIC=0,%u,%u", reply->index, reply->offer.sequence);
-    mm_base_modem_at_command_guarded (modem, command, 2, eaic_reply_current, reply,
-                                      (GAsyncReadyCallback) eaic_reply_ready, reply);
+    mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (command_port),
+                                              command, 2, eaic_reply_current, reply,
+                                              (GAsyncReadyCallback) eaic_reply_ready, reply);
 }
 
 void

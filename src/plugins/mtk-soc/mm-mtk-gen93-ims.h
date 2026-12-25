@@ -19,6 +19,8 @@
 #include "mm-base-modem.h"
 #include "mm-bearer-properties.h"
 
+gboolean mm_mtk_gen93_ims_profile_allowed (MMBearerProperties *props);
+
 /* Both entry points take ownership of the broadband bearer's task. */
 void mm_mtk_gen93_ims_connect (MMBaseModem *modem, MMPortSerialAt *primary,
                             MMBearerProperties *props, GTask *task);
