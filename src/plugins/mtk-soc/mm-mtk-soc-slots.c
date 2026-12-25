@@ -116,6 +116,21 @@ empty_tray (MMMtkSocMux *mux, guint bank, gboolean other)
            mm_mtk_soc_mux_card (mux, 2) == MM_MTK_SOC_MUX_ABSENT;
 }
 
+static void
+discard_unclaimed_packet_events (MMPortSerialAt *port)
+{
+    g_autoptr(GRegex) regex = NULL;
+
+    /* Install first so the per-operation handlers, which are prepended,
+     * see each indication before this fallback consumes it. Release only
+     * observes events with a lookahead. Without a consumer, an old ifdown
+     * or IMS rejection can be replayed when the next activation starts.
+     * Keep incomplete lines until the rest of the CMUX payload arrives. */
+    regex = g_regex_new ("(?:^|\\r\\n)\\+(?:EIF|EIMSPDN):[^\\r\\n]*\\r\\n",
+                         G_REGEX_RAW, 0, NULL);
+    mm_port_serial_at_add_unsolicited_msg_handler (port, regex, NULL, NULL, NULL);
+}
+
 /* Each indication stream has its own buffer. Only feed the unsolicited
  * handlers of its corresponding primary port. In particular these bytes
  * cannot complete or split a command on either subscription. */
@@ -180,6 +195,7 @@ mm_mtk_soc_slots_create_primary (MMBaseModem *self, GError **error)
         fail (error);
         return NULL;
     }
+    discard_unclaimed_packet_events (at);
     s->buffer = g_byte_array_new ();
     s->source = g_unix_fd_add (s->urc_fd, G_IO_IN | G_IO_HUP | G_IO_ERR, indications, s);
     s->bank = bank;
@@ -211,6 +227,8 @@ mm_mtk_soc_slots_create_primary (MMBaseModem *self, GError **error)
             slots_free (s);
             return NULL;
         }
+        if (s->packet)
+            discard_unclaimed_packet_events (s->net);
         s->net_buffer = g_byte_array_new ();
         s->net_source = g_unix_fd_add (s->net_fd, G_IO_IN | G_IO_HUP | G_IO_ERR, indications, s);
     }
