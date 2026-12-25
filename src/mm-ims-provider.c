@@ -49,7 +49,15 @@ struct _MMImsPeer {
     gboolean           dirty;
     guint              pending_dials;
     guint              retry_id;
+    GTask             *pending_hold;
 };
+
+typedef struct {
+    MMCallState target;
+    gboolean    acknowledged;
+    gboolean    changed;
+    guint       timeout_id;
+} HoldRequest;
 
 typedef struct {
     MMImsPeer  *peer;
@@ -221,6 +229,100 @@ request_finish (MMBaseCall    *call,
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 
+static void
+finish_hold (MMImsPeer *peer,
+             GError    *error)
+{
+    g_autoptr(GTask) task = g_steal_pointer (&peer->pending_hold);
+    HoldRequest *hold = g_task_get_task_data (task);
+
+    g_clear_handle_id (&hold->timeout_id, g_source_remove);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+}
+
+static gboolean
+hold_timeout (MMImsPeer *peer)
+{
+    HoldRequest *hold = g_task_get_task_data (peer->pending_hold);
+
+    hold->timeout_id = 0;
+    finish_hold (peer, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
+                                            "IMS provider did not confirm the requested call state"));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+set_held_ready (GDBusConnection *connection,
+                GAsyncResult    *res,
+                GTask           *user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    g_autoptr(GVariant) result = NULL;
+    MMImsPeer *peer = get_call (g_task_get_source_object (task))->peer;
+    HoldRequest *hold = g_task_get_task_data (task);
+
+    result = g_dbus_connection_call_finish (connection, res, NULL);
+    if (task != peer->pending_hold)
+        return;
+    if (!result || !peer->modem) {
+        finish_hold (peer, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                "IMS provider rejected the hold request"));
+        return;
+    }
+
+    /* A Changed signal can precede the reply. Invalidate any read started
+     * before SetHeld acknowledged clearing the previous failure reason. */
+    hold->acknowledged = TRUE;
+    if (hold->changed)
+        refresh (peer);
+}
+
+void
+mm_ims_provider_set_held (MMIfaceModemVoice   *modem,
+                          MMBaseCall          *call,
+                          gboolean             held,
+                          GAsyncReadyCallback  callback,
+                          gpointer             user_data)
+{
+    MMImsPeer *peer = g_object_get_data (G_OBJECT (modem), PEER_KEY);
+    ImsCall *self = get_call (call);
+    HoldRequest *hold;
+
+    if (!peer || peer->modem != modem || !self || self->peer != peer || !self->uni ||
+        mm_base_call_get_state (call) != (held ? MM_CALL_STATE_ACTIVE : MM_CALL_STATE_HELD)) {
+        g_task_report_new_error (call, callback, user_data, mm_ims_provider_set_held,
+                                 MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "No matching live IMS call");
+        return;
+    }
+    if (peer->pending_hold || peer->pending_dials) {
+        g_task_report_new_error (call, callback, user_data, mm_ims_provider_set_held,
+                                 MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS, "IMS call operation in progress");
+        return;
+    }
+
+    peer->pending_hold = g_task_new (call, NULL, callback, user_data);
+    hold = g_new0 (HoldRequest, 1);
+    hold->target = held ? MM_CALL_STATE_HELD : MM_CALL_STATE_ACTIVE;
+    /* Allow a 32 second SIP transaction and both snapshot reads. */
+    hold->timeout_id = g_timeout_add_seconds (38, (GSourceFunc) hold_timeout, peer);
+    g_task_set_task_data (peer->pending_hold, hold, g_free);
+    g_dbus_connection_call (peer->connection, peer->owner, PROVIDER_PATH, PROVIDER_NAME, "SetHeld",
+                            g_variant_new ("(sb)", self->uni, held), G_VARIANT_TYPE_UNIT,
+                            G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, peer->cancellable,
+                            (GAsyncReadyCallback) set_held_ready, g_object_ref (peer->pending_hold));
+}
+
+gboolean
+mm_ims_provider_set_held_finish (MMBaseCall    *call,
+                                GAsyncResult  *res,
+                                GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
 static const MMBaseCallOps ims_ops = {
     .start = start,
     .start_finish = request_finish,
@@ -308,6 +410,7 @@ typedef struct {
     MMCallDirection    direction;
     MMCallState        state;
     MMCallStateReason  reason;
+    gboolean           hold_failed;
 } CallInfo;
 
 static void
@@ -350,6 +453,11 @@ parse_call (GVariant *dict,
     } else if (g_str_equal (state, "active")) {
         info->state = MM_CALL_STATE_ACTIVE;
         info->reason = MM_CALL_STATE_REASON_ACCEPTED;
+        info->hold_failed = g_str_equal (reason, "hold-failed");
+    } else if (g_str_equal (state, "held")) {
+        info->state = MM_CALL_STATE_HELD;
+        info->reason = MM_CALL_STATE_REASON_UNKNOWN;
+        info->hold_failed = g_str_equal (reason, "resume-failed");
     } else if (g_str_equal (state, "terminated")) {
         info->state = MM_CALL_STATE_TERMINATED;
         if (g_str_equal (reason, "refused-or-busy"))
@@ -369,6 +477,30 @@ typedef struct {
 } Snapshot;
 
 static void
+check_hold (MMImsPeer  *peer,
+            MMBaseCall *call,
+            CallInfo   *info)
+{
+    HoldRequest *hold;
+
+    if (!peer->pending_hold || g_task_get_source_object (peer->pending_hold) != call)
+        return;
+    if (!info || mm_base_call_get_state (call) == MM_CALL_STATE_TERMINATED) {
+        finish_hold (peer, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                                "IMS call ended during hold request"));
+        return;
+    }
+    hold = g_task_get_task_data (peer->pending_hold);
+    if (!hold->acknowledged || !hold->changed)
+        return;
+    if (info->state == hold->target)
+        finish_hold (peer, NULL);
+    else if (info->hold_failed)
+        finish_hold (peer, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                "IMS call state negotiation failed"));
+}
+
+static void
 update_call (MMBaseCall *call,
              gpointer    user_data)
 {
@@ -385,6 +517,7 @@ update_call (MMBaseCall *call,
         if (mm_base_call_get_state (call) == MM_CALL_STATE_UNKNOWN)
             return; /* Not dispatched. Start can still use the modem. */
         mm_base_call_change_state (call, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_ERROR);
+        check_hold (self->peer, call, NULL);
         return;
     }
     if (!self->uni)
@@ -400,6 +533,7 @@ update_call (MMBaseCall *call,
             mm_base_call_change_state (call, info->state, info->reason);
         }
     }
+    check_hold (self->peer, call, info);
     g_hash_table_remove (snapshot->calls, self->uni);
 }
 
@@ -581,6 +715,11 @@ changed (GDBusConnection *connection,
 {
     MMImsPeer *peer = user_data;
 
+    if (peer->pending_hold) {
+        HoldRequest *hold = g_task_get_task_data (peer->pending_hold);
+
+        hold->changed = TRUE;
+    }
     /* Avoid routing new calls on a snapshot the provider invalidated. */
     peer->registered = FALSE;
     refresh (peer);
@@ -619,6 +758,9 @@ detach_peer (MMImsPeer *peer)
         g_dbus_connection_signal_unsubscribe (peer->connection, peer->subscription);
     g_clear_handle_id (&peer->retry_id, g_source_remove);
     g_cancellable_cancel (peer->cancellable);
+    if (peer->pending_hold)
+        finish_hold (peer, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED,
+                                                "IMS provider disappeared during hold request"));
     apply_snapshot (peer, NULL);
     peer->modem = NULL;
     g_object_unref (peer);

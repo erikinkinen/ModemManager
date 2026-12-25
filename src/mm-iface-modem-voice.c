@@ -898,6 +898,8 @@ typedef struct {
     MMIfaceModemVoice     *self;
     GList                 *active_calls;
     MMBaseCall            *next_call;
+    MMBaseCall            *ims_call;
+    guint                  ongoing;
 } HandleHoldAndAcceptContext;
 
 static void
@@ -905,6 +907,7 @@ handle_hold_and_accept_context_free (HandleHoldAndAcceptContext *ctx)
 {
     g_list_free_full (ctx->active_calls, g_object_unref);
     g_clear_object (&ctx->next_call);
+    g_clear_object (&ctx->ims_call);
     g_object_unref (ctx->skeleton);
     g_object_unref (ctx->invocation);
     g_object_unref (ctx->self);
@@ -935,10 +938,35 @@ hold_and_accept_ready (MMIfaceModemVoice          *self,
 }
 
 static void
+ims_hold_and_accept_ready (MMBaseCall                 *call,
+                           GAsyncResult               *res,
+                           HandleHoldAndAcceptContext *ctx)
+{
+    GError *error = NULL;
+
+    /* Only the provider's call snapshot may change an IP call's state. */
+    if (!mm_ims_provider_set_held_finish (call, res, &error))
+        mm_dbus_method_invocation_take_error (ctx->invocation, error);
+    else
+        mm_gdbus_modem_voice_complete_hold_and_accept (ctx->skeleton, ctx->invocation);
+    handle_hold_and_accept_context_free (ctx);
+}
+
+static void
 prepare_hold_and_accept_foreach (MMBaseCall                 *call,
                                  HandleHoldAndAcceptContext *ctx)
 {
-    switch (mm_base_call_get_state (call)) {
+    MMCallState state = mm_base_call_get_state (call);
+
+    if (state == MM_CALL_STATE_UNKNOWN || state == MM_CALL_STATE_TERMINATED)
+        return;
+    ctx->ongoing++;
+    if (mm_base_call_is_ip (call)) {
+        g_set_object (&ctx->ims_call, call);
+        return;
+    }
+
+    switch (state) {
     case MM_CALL_STATE_ACTIVE:
         ctx->active_calls = g_list_append (ctx->active_calls, g_object_ref (call));
         break;
@@ -988,14 +1016,6 @@ handle_hold_and_accept_auth_ready (MMIfaceAuth                *auth,
         return;
     }
 
-    if (!MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hold_and_accept ||
-        !MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hold_and_accept_finish) {
-        mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                                        "Cannot hold and accept: unsupported");
-        handle_hold_and_accept_context_free (ctx);
-        return;
-    }
-
     g_object_get (self,
                   MM_IFACE_MODEM_VOICE_CALL_LIST, &list,
                   NULL);
@@ -1005,13 +1025,28 @@ handle_hold_and_accept_auth_ready (MMIfaceAuth                *auth,
         handle_hold_and_accept_context_free (ctx);
         return;
     }
-    if (!can_use_modem_group_command (list, ctx->invocation)) {
-        g_object_unref (list);
+    mm_call_list_foreach (list, (MMCallListForeachFunc)prepare_hold_and_accept_foreach, ctx);
+    g_object_unref (list);
+    if (ctx->ims_call) {
+        MMCallState state = mm_base_call_get_state (ctx->ims_call);
+
+        if (ctx->ongoing == 1 && (state == MM_CALL_STATE_ACTIVE || state == MM_CALL_STATE_HELD)) {
+            mm_ims_provider_set_held (self, ctx->ims_call, state == MM_CALL_STATE_ACTIVE,
+                                      (GAsyncReadyCallback)ims_hold_and_accept_ready, ctx);
+            return;
+        }
+        mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                                        "Cannot hold and accept: expected one active or held IMS call");
         handle_hold_and_accept_context_free (ctx);
         return;
     }
-    mm_call_list_foreach_modem (list, (MMCallListForeachFunc)prepare_hold_and_accept_foreach, ctx);
-    g_object_unref (list);
+    if (!MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hold_and_accept ||
+        !MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hold_and_accept_finish) {
+        mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                                        "Cannot hold and accept: unsupported");
+        handle_hold_and_accept_context_free (ctx);
+        return;
+    }
 
     mm_obj_info (self, "processing user request to hold and accept voice call...");
     MM_IFACE_MODEM_VOICE_GET_IFACE (self)->hold_and_accept (

@@ -456,15 +456,22 @@ typedef struct {
     const gchar     *direction;
     const gchar     *state;
     const gchar     *uni;
+    const gchar     *reason;
     guint            status_reads;
     guint            snapshots;
     guint            dials;
     guint            accepts;
     guint            hangups;
     guint            tones;
+    guint            holds;
+    gboolean         held;
+    gboolean         reject_hold;
+    gboolean         delay_hold;
+    gboolean         second_call;
     gboolean         fail_dial;
     gboolean         delay_dial;
     GDBusMethodInvocation *dial;
+    GDBusMethodInvocation *hold;
 } Provider;
 
 static void
@@ -509,9 +516,12 @@ provider_method (GDBusConnection       *connection,
             g_variant_builder_add (&dict, "{sv}", "direction", g_variant_new_string (p->direction));
             g_variant_builder_add (&dict, "{sv}", "number", g_variant_new_string (TEST_NUMBER));
             g_variant_builder_add (&dict, "{sv}", "state", g_variant_new_string (p->state));
-            g_variant_builder_add (&dict, "{sv}", "reason", g_variant_new_string ("refused-or-busy"));
+            g_variant_builder_add (&dict, "{sv}", "reason", g_variant_new_string (p->reason ? p->reason : "refused-or-busy"));
             g_variant_builder_add_value (&calls, g_variant_builder_end (&dict));
         }
+        if (p->second_call)
+            g_variant_builder_add_parsed (&calls, "{'uni': <'other'>, 'direction': <'incoming'>,"
+                                          " 'number': <''>, 'state': <'held'>, 'reason': <'held'>}");
         g_dbus_method_invocation_return_value (invocation, g_variant_new ("(aa{sv})", &calls));
         return;
     }
@@ -536,7 +546,19 @@ provider_method (GDBusConnection       *connection,
     }
 
     g_assert_cmpstr (id, ==, p->uni);
-    if (g_str_equal (method, "Accept"))
+    if (g_str_equal (method, "SetHeld")) {
+        p->holds++;
+        g_variant_get_child (parameters, 1, "b", &p->held);
+        if (p->reject_hold) {
+            g_dbus_method_invocation_return_dbus_error (invocation, IMS_NAME ".Failed", "SetHeld failed");
+            return;
+        }
+        p->reason = NULL;
+        if (p->delay_hold) {
+            p->hold = invocation;
+            return;
+        }
+    } else if (g_str_equal (method, "Accept"))
         p->accepts++;
     else if (g_str_equal (method, "HangUp")) {
         p->hangups++;
@@ -853,6 +875,134 @@ test_ims_provider (TestFixture *tf,
 }
 
 static void
+hold_request (TestFixture   *tf,
+              GAsyncResult **result)
+{
+    g_dbus_connection_call (tf->connection, MM_DBUS_SERVICE, mm_fake_modem_get_path (tf->modem),
+                            VOICE_IFACE, "HoldAndAccept", NULL, G_VARIANT_TYPE_UNIT,
+                            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, (GAsyncReadyCallback) rpc_ready, result);
+}
+
+static void
+hold_result (TestFixture   *tf,
+             GAsyncResult **result,
+             gint           expected_error)
+{
+    g_autoptr(GVariant) reply = NULL;
+    g_autoptr(GError) error = NULL;
+
+    WAIT_FOR (*result != NULL);
+    reply = g_dbus_connection_call_finish (tf->connection, *result, &error);
+    g_clear_object (result);
+    if (expected_error >= 0) {
+        g_assert_null (reply);
+        g_assert_error (error, MM_CORE_ERROR, expected_error);
+    } else {
+        g_assert_no_error (error);
+        g_assert_nonnull (reply);
+    }
+}
+
+static void
+test_ims_hold (TestFixture *tf, gconstpointer unused)
+{
+    const gchar *path = mm_fake_modem_get_path (tf->modem);
+    MMCallList *list = mm_fake_modem_get_call_list (tf->modem);
+    Provider p = { .modem = path, .uni = "live", .direction = "incoming", .state = "incoming" };
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GAsyncResult) duplicate = NULL;
+    MMBaseCall *call, *native;
+    guint n;
+
+    g_object_set (tf->modem, "g-object-path", path, MM_IFACE_MODEM_STATE, MM_MODEM_STATE_REGISTERED, NULL);
+    native = create_call (tf, TEST_NUMBER, "modem");
+    provider_start (&p, tf->dbus);
+    WAIT_FOR (mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN) != NULL);
+    call = mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN);
+
+    /* A ringing, mixed or ambiguous call list must not dispatch SetHeld. */
+    hold_request (tf, &result);
+    hold_result (tf, &result, MM_CORE_ERROR_UNSUPPORTED);
+    p.state = "active";
+    notify_changed (&p);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_ACTIVE);
+    mm_base_call_change_state (native, MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_ACCEPTED);
+    hold_request (tf, &result);
+    hold_result (tf, &result, MM_CORE_ERROR_UNSUPPORTED);
+    mm_base_call_change_state (native, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_TERMINATED);
+    n = mm_call_list_get_count (list);
+    p.second_call = TRUE;
+    notify_changed (&p);
+    WAIT_FOR (mm_call_list_get_count (list) == n + 1);
+    hold_request (tf, &result);
+    hold_result (tf, &result, MM_CORE_ERROR_UNSUPPORTED);
+    p.second_call = FALSE;
+    n = p.snapshots;
+    notify_changed (&p);
+    WAIT_FOR (p.snapshots > n);
+    assert_audio_path (tf, call, "ip");
+    g_assert_cmpuint (p.holds, ==, 0);
+
+    /* Existing calls remain controllable without new-call registration.
+     * The queued reply alone cannot complete HoldAndAccept. */
+    hold_request (tf, &result);
+    WAIT_FOR (p.holds == 1);
+    g_assert_true (p.held);
+    hold_request (tf, &duplicate);
+    hold_result (tf, &duplicate, MM_CORE_ERROR_IN_PROGRESS);
+    g_assert_null (result);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_ACTIVE);
+    p.state = p.reason = "held";
+    notify_changed (&p);
+    hold_result (tf, &result, -1);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_HELD);
+
+    /* A rejected resume must leave the call held. */
+    hold_request (tf, &result);
+    WAIT_FOR (p.holds == 2);
+    g_assert_false (p.held);
+    p.reason = "resume-failed";
+    notify_changed (&p);
+    hold_result (tf, &result, MM_CORE_ERROR_FAILED);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_HELD);
+
+    /* A signal and snapshot may also race ahead of the acknowledgement. */
+    p.delay_hold = TRUE;
+    hold_request (tf, &result);
+    WAIT_FOR (p.hold != NULL);
+    g_assert_false (p.held);
+    p.state = "active";
+    p.reason = "resumed";
+    notify_changed (&p);
+    WAIT_FOR (mm_base_call_get_state (call) == MM_CALL_STATE_ACTIVE);
+    g_assert_null (result);
+    g_dbus_method_invocation_return_value (g_steal_pointer (&p.hold), NULL);
+    hold_result (tf, &result, -1);
+    assert_audio_path (tf, call, "ip");
+
+    p.delay_hold = FALSE;
+    p.reject_hold = TRUE;
+    hold_request (tf, &result);
+    hold_result (tf, &result, MM_CORE_ERROR_FAILED);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_ACTIVE);
+    p.reject_hold = FALSE;
+    hold_request (tf, &result);
+    WAIT_FOR (p.holds == 5);
+    p.reason = "hold-failed";
+    notify_changed (&p);
+    hold_result (tf, &result, MM_CORE_ERROR_FAILED);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_ACTIVE);
+
+    /* A new provider cannot complete a previous owner's operation. */
+    hold_request (tf, &result);
+    WAIT_FOR (p.holds == 6);
+    assert_audio_path (tf, call, "ip");
+    provider_stop (&p);
+    hold_result (tf, &result, MM_CORE_ERROR_ABORTED);
+    g_assert_cmpint (mm_base_call_get_state (call), ==, MM_CALL_STATE_TERMINATED);
+}
+
+static void
 test_ims_early_hangup (TestFixture *tf, gconstpointer unused)
 {
     const gchar *path = mm_fake_modem_get_path (tf->modem);
@@ -1150,6 +1300,7 @@ int main (int argc, char **argv)
     TCASE ("/MM/Call/disable-ringing", NULL, test_disable_ringing);
     TCASE ("/MM/Call/AT/dial-result", NULL, test_dial_result);
     TCASE ("/MM/Call/IMS/provider", NULL, test_ims_provider);
+    TCASE ("/MM/Call/IMS/hold", NULL, test_ims_hold);
     TCASE ("/MM/Call/IMS/early-hangup", NULL, test_ims_early_hangup);
     for (i = 0; i < G_N_ELEMENTS (tests); i++) {
         TCASE(tests[i].desc, &tests[i], test_dtmf_nostop);

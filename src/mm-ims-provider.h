@@ -22,5 +22,13 @@ void     mm_ims_provider_watch   (MMIfaceModemVoice *modem);
 void     mm_ims_provider_unwatch (MMIfaceModemVoice *modem);
 gboolean mm_ims_provider_select  (MMIfaceModemVoice *modem,
                                   MMBaseCall        *call);
+void     mm_ims_provider_set_held        (MMIfaceModemVoice   *modem,
+                                          MMBaseCall          *call,
+                                          gboolean             held,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+gboolean mm_ims_provider_set_held_finish (MMBaseCall          *call,
+                                          GAsyncResult        *res,
+                                          GError             **error);
 
 #endif

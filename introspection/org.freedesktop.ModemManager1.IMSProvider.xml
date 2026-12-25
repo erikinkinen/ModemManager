@@ -31,7 +31,7 @@
       Each dictionary contains strings "uni" (non-empty, opaque call ID
       unique for the lifetime of this owner), "number" (may be empty),
       "direction" (incoming or outgoing), "state" (incoming, dialing,
-      ringing, active or terminated) and "reason" (e.g. accepted,
+      ringing, active, held or terminated) and "reason" (e.g. accepted,
       local-hangup, remote-hangup, refused-or-busy or error). Omission
       of a previously reported call also indicates termination. A new
       bus owner starts a new call namespace.
@@ -65,6 +65,22 @@
     <method name="SendDtmf">
       <arg name="uni" type="s" direction="in"/>
       <arg name="tones" type="s" direction="in"/>
+    </method>
+
+    <!--
+      SetHeld:
+      @uni: The unique ID of an active or held call.
+      @held: True to place the call on hold, false to resume it.
+
+      Acknowledge a queued request after clearing any previous failure
+      reason. Emit Changed when negotiation completes. GetCalls reports
+      "held" with reason "held" or "active" with reason "resumed" after
+      success. On failure keep the original state and report reason
+      "hold-failed" or "resume-failed". Reject overlapping requests.
+    -->
+    <method name="SetHeld">
+      <arg name="uni" type="s" direction="in"/>
+      <arg name="held" type="b" direction="in"/>
     </method>
 
     <!-- Invalidates both snapshots. Emit after changing status or calls.
