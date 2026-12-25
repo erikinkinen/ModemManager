@@ -424,32 +424,17 @@ test_apn (void)
 }
 
 void register_inventory_tests (void);
+void register_storage_tests (void);
 
 static void
 test_session_mode (void)
 {
-    const gchar *dirs = "/run/mt6293-ims:/run/mt6293:/run/other";
-    struct stat runtime = { .st_mode = S_IFDIR | 0700 };
-
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, NULL, NULL), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, NULL, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, NULL), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, MM_MT6293_IMS_DIR, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, "/run/mt6293", &runtime), ==, MM_MT6293_SESSION_AUTO);
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_AUTO);
-    g_assert_cmpint (mm_mt6293_session_mode ("0", dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode ("", dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode ("wrong", dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    g_assert_cmpint (mm_mt6293_session_mode ("networkmanager", NULL, NULL), ==, MM_MT6293_SESSION_NETWORK_MANAGER);
-    g_assert_cmpint (mm_mt6293_session_mode ("1", NULL, NULL), ==, MM_MT6293_SESSION_STANDALONE);
-
-    runtime.st_uid = 1000;
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    runtime.st_uid = 0;
-    runtime.st_mode = S_IFDIR | 0755;
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
-    runtime.st_mode = S_IFLNK | 0700;
-    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode (NULL), ==, MM_MT6293_SESSION_NETWORK_MANAGER);
+    g_assert_cmpint (mm_mt6293_session_mode ("networkmanager"), ==, MM_MT6293_SESSION_NETWORK_MANAGER);
+    g_assert_cmpint (mm_mt6293_session_mode ("1"), ==, MM_MT6293_SESSION_STANDALONE);
+    g_assert_cmpint (mm_mt6293_session_mode ("0"), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode (""), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode ("wrong"), ==, MM_MT6293_SESSION_DISABLED);
 }
 
 static void
@@ -510,6 +495,7 @@ main (int argc, char **argv)
     g_test_init (&argc, &argv, NULL);
     g_test_add_func ("/mtk-soc/platform", test_platform);
     register_inventory_tests ();
+    register_storage_tests ();
     g_test_add_func ("/mtk-soc/network/modes", test_modes);
     g_test_add_func ("/mtk-soc/network/invalid-modes", test_invalid_modes);
     g_test_add_func ("/mtk-soc/network/profile-apn", test_profile_apn);

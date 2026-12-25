@@ -11,6 +11,7 @@ ExecStart=@sbindir@/ModemManager
 StandardError=null
 Restart=on-abort
 KillMode=mixed
+@MM_CORE_LIMIT@
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
 ProtectSystem=true
 ProtectHome=true

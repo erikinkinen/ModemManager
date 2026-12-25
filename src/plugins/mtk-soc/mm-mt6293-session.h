@@ -23,12 +23,9 @@ typedef enum {
     MM_MT6293_SESSION_DISABLED,
     MM_MT6293_SESSION_STANDALONE,
     MM_MT6293_SESSION_NETWORK_MANAGER,
-    MM_MT6293_SESSION_AUTO,
 } MMMt6293SessionMode;
 
-MMMt6293SessionMode mm_mt6293_session_mode (const gchar       *mode,
-                                           const gchar       *runtime_dirs,
-                                           const struct stat *runtime);
+MMMt6293SessionMode mm_mt6293_session_mode (const gchar *mode);
 gboolean mm_mt6293_controller_matches (const struct stat *node,
                                       const gchar       *dev,
                                       const gchar       *driver);

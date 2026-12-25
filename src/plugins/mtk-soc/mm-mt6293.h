@@ -33,7 +33,6 @@ mm_mt6293_matches (const gchar **drivers)
 }
 
 #define MM_MT6293_IMS_DEVICE "ccmni-ims0"
-#define MM_MT6293_IMS_DIR    "/run/mt6293-ims"
 
 extern const MMMtkSocMuxLayout mm_mt6293_mux_layout;
 

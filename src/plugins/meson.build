@@ -784,6 +784,7 @@ endif
 # plugin: mtk-soc
 if plugins_options['mtk-soc']
   mtk_soc_inc = include_directories('mtk-soc')
+  mtk_soc_state = '-DPKGSTATEDIR="@0@"'.format(mm_prefix / mm_pkgsharedstatedir)
   sources = files(
     'mtk-soc/mm-plugin-mtk-soc.c',
     'mtk-soc/mm-mtk-gen93-bearer.c',
@@ -800,6 +801,8 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-mtk-gen93-release.c',
     'mtk-soc/mm-mtk-gen93-fs.c',
     'mtk-soc/mm-mt6293-session.c',
+    'mtk-soc/mm-mt6293-storage.c',
+    'mtk-soc/mm-mt6293-snapshot.c',
     'mtk-soc/mm-mtk-gen93-ims.c',
     'mtk-soc/mm-mtk-soc-voice.c',
     'mtk-soc/mm-mtk-soc-eaic.c',
@@ -817,14 +820,17 @@ if plugins_options['mtk-soc']
 
   plugins += {'plugin-mtk-soc': {
     'plugin': true,
-    'module': {'sources': sources, 'include_directories': plugins_incs + [mtk_soc_inc], 'c_args': '-DMM_MODULE_NAME="mtk-soc"'},
+    'module': {'sources': sources, 'include_directories': plugins_incs + [mtk_soc_inc], 'c_args': ['-DMM_MODULE_NAME="mtk-soc"', mtk_soc_state]},
     'test': {
       'sources': files(
         'mtk-soc/tests/test-voice.c',
         'mtk-soc/tests/test-inventory.c',
+        'mtk-soc/tests/test-storage.c',
         'mtk-soc/mm-mtk-soc-voice.c',
         'mtk-soc/mm-mtk-gen93-fs.c',
         'mtk-soc/mm-mt6293-session.c',
+        'mtk-soc/mm-mt6293-storage.c',
+        'mtk-soc/mm-mt6293-snapshot.c',
         'mtk-soc/mm-mtk-gen93.c',
         'mtk-soc/mm-mtk-soc-network.c',
         'mtk-soc/mm-mtk-gen93-inventory.c',
@@ -833,6 +839,7 @@ if plugins_options['mtk-soc']
         'mtk-soc/mm-mt6293.c',
       ),
       'include_directories': mtk_soc_inc,
+      'c_args': mtk_soc_state,
       'dependencies': [glib_deps, include_dep],
     },
   }}

@@ -7,6 +7,7 @@ endif
 
 service_conf = {
   'sbindir': mm_prefix / mm_sbindir,
+  'MM_CORE_LIMIT': (plugins_options['mtk-soc'] ? 'LimitCORE=0' : ''),
   'MM_POLKIT_SERVICE': (enable_polkit ? 'polkit.service' : ''),
 }
 

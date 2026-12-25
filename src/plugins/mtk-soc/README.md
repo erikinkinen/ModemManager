@@ -4,28 +4,47 @@ The MT6763 platform driver publishes a misc controller before it creates
 WWAN ports. The plugin waits for that controller from startup, so the module
 can load either before or after ModemManager.
 
-The optional service drop-in must grant ModemManager a private
-`RuntimeDirectory=mt6293` with `RuntimeDirectoryMode=0700`. Automatic startup
-requires both an exact `/run/mt6293` entry in systemd's `RUNTIME_DIRECTORY`
-list and an existing root-owned directory with that mode. A leftover directory
-or the separate `/run/mt6293-ims` entry alone leaves startup disabled.
-
 Before opening `/dev/mt6293-md1`, discovery checks the root-owned character
 device against the misc device number and its bound `mt6763-md1` platform
 driver in sysfs. The opened descriptor must refer to the same node.
-NetworkManager must report both networking and WWAN enabled before storage
-preparation and again before modem startup. An unavailable NetworkManager
-defers startup. The kernel checks rfkill during both CHECK and RUN.
+By default, NetworkManager must report both networking and WWAN enabled
+before storage preparation and again before modem startup. An unavailable
+NetworkManager defers startup. The kernel checks rfkill during both CHECK
+and RUN.
 
-The service needs mount and network administration capabilities plus
-`CAP_CHOWN` and `CAP_DAC_OVERRIDE` for overlay copy-up. Keep system files
-protected and grant write access to the private runtime and state directories.
-The worker checks the firmware and partition layout, mounts factory filesystems
-read-only without journal replay in a private namespace, and keeps mutable state
-under `/var/lib/ModemManager/mt6293`.
+Set `MM_MT6293_ENABLE=0` to disable the early controller. The explicit
+value `networkmanager` selects the default policy. The value `1` enables
+standalone operation without NetworkManager. Both retain controller and
+storage checks. Other values, including an empty string, disable startup.
 
-An explicit `MM_MT6293_ENABLE` overrides automatic discovery. Set it to `0`
-to disable the early controller. Legacy setups can use `networkmanager` to
-request the controller directly while following saved WWAN policy, or `1`
-for standalone operation without NetworkManager. Both still require the kernel
-and storage checks. Other values, including an empty string, disable startup.
+## Factory files and persistent state
+
+The bootloader checks both trusted firmware images and prepares a bounded
+factory snapshot in reserved memory. Linux exposes it as a 4 MiB read-only
+NVMEM provider accessible to root. ModemManager looks for exactly one
+provider whose sole DT compatible is `volla,yggdrasil-modem-files`.
+Discovery retries if the provider has yet to appear. An ambiguous match,
+unsafe permissions, bad format, missing verification flag or incorrect
+SHA-256 digest prevents startup. The digest checks the archive's integrity.
+Firmware and partition verification remain the bootloader's responsibility.
+
+The worker holds an exclusive lock in the root-owned private directory
+`mt6293` below ModemManager's state directory, normally
+`/var/lib/ModemManager`. It validates the archive on each start and clears
+the temporary buffer before RUN. The first import publishes a complete
+`files` directory atomically. A private marker binds the imported state
+to the factory identity records and sits outside the modem's drive roots.
+Subsequent starts reuse the existing drives, preserving deletions and
+local updates. A replacement archive alone does not update the on-disk
+drives. The modem protocol exposes W and T read-only. Z, X, Y, V and U
+are writable. Never copy a state directory between devices.
+
+For systems with legacy OverlayFS upper directories, run the one-time
+import offline under the same lock with ModemManager stopped. The import
+requires root with CAP_SYS_ADMIN to see trusted overlay attributes and
+CAP_DAC_OVERRIDE to read Android-owned files. The ordinary service keeps
+its default capability set. The migration applies whiteouts and opaque
+directories, copies the plain U drive, and preserves the original
+directories. A partial published tree or failed migration prevents startup.
+Inspect it offline before retrying. Keep factory contents, identity digests
+and archive bytes out of diagnostic logs.
