@@ -16,8 +16,10 @@
 /* Synthetic replies only. No modem, network or filesystem operations. */
 
 #include <sys/socket.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include "mm-mt6293.h"
+#include "mm-mt6293-session.h"
 #include "mm-mtk-gen93.h"
 #include "mm-modem-mtk-soc.h"
 #include "mm-mtk-gen93-fs.h"
@@ -424,6 +426,57 @@ test_apn (void)
 void register_inventory_tests (void);
 
 static void
+test_session_mode (void)
+{
+    const gchar *dirs = "/run/mt6293-ims:/run/mt6293:/run/other";
+    struct stat runtime = { .st_mode = S_IFDIR | 0700 };
+
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, NULL, NULL), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, NULL, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, NULL), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, MM_MT6293_IMS_DIR, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, "/run/mt6293", &runtime), ==, MM_MT6293_SESSION_AUTO);
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_AUTO);
+    g_assert_cmpint (mm_mt6293_session_mode ("0", dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode ("", dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode ("wrong", dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    g_assert_cmpint (mm_mt6293_session_mode ("networkmanager", NULL, NULL), ==, MM_MT6293_SESSION_NETWORK_MANAGER);
+    g_assert_cmpint (mm_mt6293_session_mode ("1", NULL, NULL), ==, MM_MT6293_SESSION_STANDALONE);
+
+    runtime.st_uid = 1000;
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    runtime.st_uid = 0;
+    runtime.st_mode = S_IFDIR | 0755;
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+    runtime.st_mode = S_IFLNK | 0700;
+    g_assert_cmpint (mm_mt6293_session_mode (NULL, dirs, &runtime), ==, MM_MT6293_SESSION_DISABLED);
+}
+
+static void
+test_session_controller (void)
+{
+    const gchar *driver = "/sys/bus/platform/drivers/mt6763-md1";
+    struct stat node = { .st_mode = S_IFCHR | 0600, .st_rdev = makedev (10, 123) };
+
+    g_assert_true (mm_mt6293_controller_matches (&node, "10:123\n", driver));
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:124\n", driver));
+    g_assert_false (mm_mt6293_controller_matches (&node, "11:123\n", driver));
+    g_assert_false (mm_mt6293_controller_matches (&node, NULL, driver));
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", NULL));
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", "/sys/bus/pci/drivers/mt6763-md1"));
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", "/sys/bus/platform/drivers/mt6768-md1"));
+    node.st_uid = 1000;
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", driver));
+    node.st_uid = 0;
+    node.st_mode = S_IFCHR | 0660;
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", driver));
+    node.st_mode = S_IFBLK | 0600;
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", driver));
+    node.st_mode = S_IFLNK | 0600;
+    g_assert_false (mm_mt6293_controller_matches (&node, "10:123\n", driver));
+}
+
+static void
 test_platform (void)
 {
     const gchar *soc[] = { "mt6763-md1", NULL };
@@ -462,6 +515,8 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/network/profile-apn", test_profile_apn);
     g_test_add_func ("/mtk-soc/network/registration", test_registration);
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
+    g_test_add_func ("/mtk-soc/session/mode", test_session_mode);
+    g_test_add_func ("/mtk-soc/session/controller", test_session_controller);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);
     g_test_add_func ("/mtk-soc/voice/progress-mask", test_progress_mask);
     g_test_add_func ("/mtk-soc/voice/release", test_release);

@@ -816,6 +816,7 @@ if plugins_options['mtk-soc']
         'mtk-soc/tests/test-inventory.c',
         'mtk-soc/mm-mtk-soc-voice.c',
         'mtk-soc/mm-mtk-gen93-fs.c',
+        'mtk-soc/mm-mt6293-session.c',
         'mtk-soc/mm-mtk-gen93.c',
         'mtk-soc/mm-mtk-soc-network.c',
         'mtk-soc/mm-mtk-gen93-inventory.c',

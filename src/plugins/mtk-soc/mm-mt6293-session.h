@@ -16,8 +16,22 @@
 #ifndef MM_MT6293_SESSION_H
 #define MM_MT6293_SESSION_H
 
+#include <sys/stat.h>
 #include <glib-object.h>
 
+typedef enum {
+    MM_MT6293_SESSION_DISABLED,
+    MM_MT6293_SESSION_STANDALONE,
+    MM_MT6293_SESSION_NETWORK_MANAGER,
+    MM_MT6293_SESSION_AUTO,
+} MMMt6293SessionMode;
+
+MMMt6293SessionMode mm_mt6293_session_mode (const gchar       *mode,
+                                           const gchar       *runtime_dirs,
+                                           const struct stat *runtime);
+gboolean mm_mt6293_controller_matches (const struct stat *node,
+                                      const gchar       *dev,
+                                      const gchar       *driver);
 void mm_mt6293_session_attach (GObject *plugin);
 
 #endif

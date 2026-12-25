@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -25,17 +26,21 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 
 #include "mm-mtk-gen93-fs.h"
+#include "mm-mt6293.h"
 #include "mm-mt6293-session.h"
 
 /* Provisional Linux interface, synchronized with uapi/linux/mt6293.h. */
 #define MT6293_CHECK _IO ('M', 0xe0)
 #define MT6293_RUN   _IOW ('M', 0xe1, gint32)
-#define CONTROL "/dev/mt6293-md1"
+#define CONTROLLER "mt6293-md1"
+#define CONTROL "/dev/" CONTROLLER
+#define MISC "/sys/class/misc/" CONTROLLER
 #define STATE "/var/lib/ModemManager/mt6293"
 #define RUNTIME "/run/mt6293"
 
@@ -53,6 +58,7 @@ typedef struct {
     gint finished;
     gboolean retry;
     gboolean follow_nm;
+    gboolean automatic;
     guint timer;
 } Session;
 
@@ -66,6 +72,59 @@ typedef struct {
     gchar *path;
     gboolean mounted;
 } Volume;
+
+/* An installed service drop-in grants access to the private runtime directory.
+ * A leftover directory or the similarly named IMS directory alone
+ * must never enable a new controller. Explicit settings take precedence. */
+MMMt6293SessionMode
+mm_mt6293_session_mode (const gchar       *mode,
+                        const gchar       *runtime_dirs,
+                        const struct stat *runtime)
+{
+    g_auto(GStrv) dirs = NULL;
+
+    if (mode) {
+        if (g_str_equal (mode, "networkmanager"))
+            return MM_MT6293_SESSION_NETWORK_MANAGER;
+        if (g_str_equal (mode, "1"))
+            return MM_MT6293_SESSION_STANDALONE;
+        return MM_MT6293_SESSION_DISABLED;
+    }
+
+    if (!runtime_dirs || !runtime || !S_ISDIR (runtime->st_mode) ||
+        runtime->st_uid || (runtime->st_mode & 0777) != 0700)
+        return MM_MT6293_SESSION_DISABLED;
+    dirs = g_strsplit (runtime_dirs, ":", -1);
+    return g_strv_contains ((const gchar *const *) dirs, RUNTIME) ?
+           MM_MT6293_SESSION_AUTO : MM_MT6293_SESSION_DISABLED;
+}
+
+gboolean
+mm_mt6293_controller_matches (const struct stat *node,
+                              const gchar       *dev,
+                              const gchar       *driver)
+{
+    g_autofree gchar *expected = NULL;
+
+    if (!S_ISCHR (node->st_mode) || node->st_uid || (node->st_mode & 0077) ||
+        g_strcmp0 (driver, "/sys/bus/platform/drivers/" MM_MT6293_DRIVER))
+        return FALSE;
+    expected = g_strdup_printf ("%u:%u\n", (guint) major (node->st_rdev), (guint) minor (node->st_rdev));
+    return !g_strcmp0 (dev, expected);
+}
+
+/* The WWAN ports arrive only after RUN. Match the misc device to its bound
+ * platform driver before opening it, then pin that same node for both ioctls. */
+static gboolean
+discover_controller (struct stat *node)
+{
+    g_autofree gchar *driver = realpath (MISC "/device/driver", NULL);
+    g_autofree gchar *dev = NULL;
+
+    return !lstat (CONTROL, node) &&
+           g_file_get_contents (MISC "/dev", &dev, NULL, NULL) &&
+           mm_mt6293_controller_matches (node, dev, driver);
+}
 
 static guint32
 le32 (const guint8 *ptr)
@@ -332,15 +391,23 @@ wwan_allowed (Session *session)
 static gboolean
 start (Session *session)
 {
-    g_auto(LocalFd) control = open (CONTROL, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    g_auto(LocalFd) control = -1;
     g_auto(LocalFd) lock = -1;
     g_autoptr(GPtrArray) mounts = g_ptr_array_new_with_free_func (volume_clear);
     MMMtkGen93Fs *fs;
     gchar base[] = RUNTIME "/session.XXXXXX";
     gboolean retry = FALSE;
+    struct stat expected = { 0 }, opened;
 
+    if (session->automatic && !discover_controller (&expected))
+        return !g_file_test (CONTROL, G_FILE_TEST_EXISTS);
+    control = open (CONTROL, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (control < 0)
         return errno == ENOENT || errno == ENODEV;
+    if (session->automatic &&
+        (fstat (control, &opened) || opened.st_dev != expected.st_dev ||
+         opened.st_ino != expected.st_ino || opened.st_rdev != expected.st_rdev))
+        return FALSE;
     if (ioctl (control, MT6293_CHECK))
         return errno == ERFKILL || errno == EHOSTDOWN;
     if (!wwan_allowed (session))
@@ -422,15 +489,18 @@ session_free (gpointer data)
 void
 mm_mt6293_session_attach (GObject *plugin)
 {
-    const gchar *mode = g_getenv ("MM_MT6293_ENABLE");
+    const gchar *setting = g_getenv ("MM_MT6293_ENABLE");
+    MMMt6293SessionMode mode;
+    struct stat runtime;
     Session *session;
-    gboolean follow_nm;
 
-    follow_nm = !g_strcmp0 (mode, "networkmanager");
-    if (!follow_nm && g_strcmp0 (mode, "1"))
+    mode = mm_mt6293_session_mode (setting, g_getenv ("RUNTIME_DIRECTORY"),
+                                   !setting && !lstat (RUNTIME, &runtime) ? &runtime : NULL);
+    if (mode == MM_MT6293_SESSION_DISABLED)
         return;
     session = g_new0 (Session, 1);
-    session->follow_nm = follow_nm;
+    session->automatic = mode == MM_MT6293_SESSION_AUTO;
+    session->follow_nm = mode != MM_MT6293_SESSION_STANDALONE;
     g_mutex_init (&session->lock);
     session->peer = -1;
     session->timer = g_timeout_add_seconds (2, check_controller, session);
