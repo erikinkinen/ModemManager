@@ -51,6 +51,66 @@ G_DEFINE_TYPE_WITH_CODE (MMModemMtkSoc, mm_modem_mtk_soc, MM_TYPE_BROADBAND_MODE
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, messaging_iface_init)
                          G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, modem_3gpp_iface_init))
 
+static MMIfaceModemInterface *iface_modem_parent;
+
+/* Both subscriptions share the physical WWAN device. Prefer its identity
+ * over the firmware's placeholder AT replies, one field at a time. */
+static gboolean
+load_physical_identity (MMIfaceModem        *self,
+                        const gchar       *(*get_value) (MMKernelDevice *),
+                        GAsyncReadyCallback  callback,
+                        gpointer             data)
+{
+    MMPortSerialAt *port;
+    MMKernelDevice *device;
+    g_autofree gchar *value = NULL;
+    g_autoptr(GTask) task = NULL;
+
+    port = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+    device = port ? mm_port_peek_kernel_device (MM_PORT (port)) : NULL;
+    if (!device)
+        return FALSE;
+
+    value = g_strdup (get_value (device));
+    if (!value || !*g_strstrip (value) || !g_utf8_validate (value, -1, NULL))
+        return FALSE;
+
+    task = g_task_new (self, NULL, callback, data);
+    g_task_set_source_tag (task, load_physical_identity);
+    g_task_return_pointer (task, g_steal_pointer (&value), g_free);
+    return TRUE;
+}
+
+static void
+load_manufacturer (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    if (!load_physical_identity (self, mm_kernel_device_get_physdev_manufacturer, callback, data))
+        iface_modem_parent->load_manufacturer (self, callback, data);
+}
+
+static gchar *
+load_manufacturer_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    if (!g_async_result_is_tagged (res, load_physical_identity))
+        return iface_modem_parent->load_manufacturer_finish (self, res, error);
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+load_model (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    if (!load_physical_identity (self, mm_kernel_device_get_physdev_product, callback, data))
+        iface_modem_parent->load_model (self, callback, data);
+}
+
+static gchar *
+load_model_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    if (!g_async_result_is_tagged (res, load_physical_identity))
+        return iface_modem_parent->load_model_finish (self, res, error);
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
 static void
 lock_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
@@ -840,7 +900,13 @@ modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
 static void
 modem_iface_init (MMIfaceModemInterface *iface)
 {
+    iface_modem_parent = g_type_interface_peek_parent (iface);
+
     iface->create_bearer_list = create_bearer_list;
+    iface->load_manufacturer = load_manufacturer;
+    iface->load_manufacturer_finish = load_manufacturer_finish;
+    iface->load_model = load_model;
+    iface->load_model_finish = load_model_finish;
     iface->load_unlock_required = load_unlock_required;
     iface->load_unlock_required_finish = load_unlock_required_finish;
     iface->load_power_state = load_power_state;
