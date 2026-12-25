@@ -171,6 +171,7 @@ static guint signals[SIGNAL_LAST];
 #define CIND_INDICATOR_IS_VALID(u) (u != CIND_INDICATOR_INVALID)
 
 typedef struct _PortsContext PortsContext;
+typedef struct _SmsPartContext SmsPartContext;
 
 struct _MMBroadbandModemPrivate {
     /* Broadband modem specific implementation */
@@ -268,6 +269,9 @@ struct _MMBroadbandModemPrivate {
     MMSmsStorage modem_messaging_sms_default_storage;
     /* Implementation helpers */
     gboolean sms_supported_modes_checked;
+    GQueue sms_pending;
+    SmsPartContext *sms_read;
+    gboolean sms_indications_enabled;
     gboolean mem1_storage_locked;
     MMSmsStorage current_sms_mem1_storage;
     gboolean mem2_storage_locked;
@@ -7140,6 +7144,10 @@ modem_messaging_init_current_storages (MMIfaceModemMessaging *self,
  * the default one if needed.
  */
 
+static void sms_part_next (MMBroadbandModem *self);
+static void sms_part_command (SmsPartContext *ctx, const gchar *command, guint timeout,
+                              GAsyncReadyCallback callback, gpointer data);
+
 static void
 modem_messaging_unlock_storages (MMIfaceModemMessaging *_self,
                                  gboolean               mem1,
@@ -7156,6 +7164,8 @@ modem_messaging_unlock_storages (MMIfaceModemMessaging *_self,
         g_assert (self->priv->mem2_storage_locked);
         self->priv->mem2_storage_locked = FALSE;
     }
+    if (mem1)
+        sms_part_next (self);
 }
 
 static gboolean
@@ -7195,6 +7205,8 @@ lock_storages_cpms_set_ready (MMBaseModem *_self,
             self->priv->current_sms_mem2_storage = ctx->previous_mem2;
             self->priv->mem2_storage_locked = FALSE;
         }
+        if (ctx->mem1_locked)
+            sms_part_next (self);
         g_task_return_error (task, error);
     }
     else
@@ -7204,11 +7216,12 @@ lock_storages_cpms_set_ready (MMBaseModem *_self,
 }
 
 static void
-modem_messaging_lock_storages (MMIfaceModemMessaging *_self,
-                               MMSmsStorage           mem1, /* reading/listing/deleting */
-                               MMSmsStorage           mem2, /* storing/sending */
-                               GAsyncReadyCallback    callback,
-                               gpointer               user_data)
+lock_storages (MMIfaceModemMessaging *_self,
+               MMSmsStorage           mem1, /* reading/listing/deleting */
+               MMSmsStorage           mem2, /* storing/sending */
+               SmsPartContext        *indication,
+               GAsyncReadyCallback    callback,
+               gpointer               user_data)
 {
     MMBroadbandModem *self = MM_BROADBAND_MODEM (_self);
     LockSmsStoragesContext *ctx;
@@ -7225,7 +7238,7 @@ modem_messaging_lock_storages (MMIfaceModemMessaging *_self,
             self,
             callback,
             user_data,
-            modem_messaging_lock_storages,
+            lock_storages,
             MM_CORE_ERROR,
             MM_CORE_ERROR_RETRY,
             "SMS storage currently locked, try again later");
@@ -7287,15 +7300,24 @@ modem_messaging_lock_storages (MMIfaceModemMessaging *_self,
     else
         cmd = g_strdup_printf ("+CPMS=\"%s\"", mem1_str);
 
-    mm_base_modem_at_command (MM_BASE_MODEM (self),
-                              cmd,
-                              3,
-                              FALSE,
-                              (GAsyncReadyCallback)lock_storages_cpms_set_ready,
-                              task);
+    if (indication)
+        sms_part_command (indication, cmd, 3, (GAsyncReadyCallback) lock_storages_cpms_set_ready, task);
+    else
+        mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, 3, FALSE,
+                                  (GAsyncReadyCallback) lock_storages_cpms_set_ready, task);
     g_free (mem1_str);
     g_free (mem2_str);
     g_free (cmd);
+}
+
+static void
+modem_messaging_lock_storages (MMIfaceModemMessaging *self,
+                               MMSmsStorage           mem1,
+                               MMSmsStorage           mem2,
+                               GAsyncReadyCallback    callback,
+                               gpointer               user_data)
+{
+    lock_storages (self, mem1, mem2, NULL, callback, user_data);
 }
 
 /*****************************************************************************/
@@ -7489,144 +7511,231 @@ modem_messaging_setup_cleanup_unsolicited_events_finish (MMIfaceModemMessaging *
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 
-typedef struct {
-    guint idx;
-} SmsPartContext;
+/* +CMTI can arrive while another read, list or delete owns mem1. Queue
+ * only the storage and index with their original endpoint identities.
+ * Run one read at a time and wake on unlock, without a polling timer. */
+#define MAX_PENDING_SMS_PARTS 32
+
+struct _SmsPartContext {
+    MMBroadbandModem *self; /* owned by the queue's modem or the outstanding AT task */
+    MMPortSerialAt   *source;
+    MMIfacePortAt    *target;
+    MMSmsStorage      storage;
+    guint             idx;
+    guint             slot;
+    gboolean          cancelled;
+    GCancellable     *non_serial_cancellable;
+};
+
+static void
+sms_part_free (SmsPartContext *ctx)
+{
+    g_clear_object (&ctx->non_serial_cancellable);
+    g_object_unref (ctx->source);
+    g_object_unref (ctx->target);
+    g_free (ctx);
+}
+
+static void
+sms_parts_reset (MMBroadbandModem *self)
+{
+    self->priv->sms_indications_enabled = FALSE;
+    while (!g_queue_is_empty (&self->priv->sms_pending))
+        sms_part_free (g_queue_pop_head (&self->priv->sms_pending));
+    /* Drain an already transmitted command before releasing its lock.
+     * A late response cannot publish into a subsequent session. */
+    if (self->priv->sms_read) {
+        self->priv->sms_read->cancelled = TRUE;
+        if (self->priv->sms_read->non_serial_cancellable)
+            g_cancellable_cancel (self->priv->sms_read->non_serial_cancellable);
+    }
+}
+
+static gboolean
+sms_part_current (gpointer data)
+{
+    SmsPartContext   *ctx = data;
+    MMBroadbandModem *self = ctx->self;
+    MMBaseModem      *modem = MM_BASE_MODEM (self);
+
+    /* Slot zero denotes a modem without a published slot inventory. */
+    if (ctx->slot && (!self->priv->modem_sim ||
+                      !mm_gdbus_sim_get_active (MM_GDBUS_SIM (self->priv->modem_sim)) ||
+                      mm_base_sim_get_slot_number (self->priv->modem_sim) != ctx->slot))
+        return FALSE;
+    return (!ctx->cancelled &&
+            self->priv->sms_indications_enabled &&
+            self->priv->modem_state >= MM_MODEM_STATE_ENABLING &&
+            self->priv->modem_messaging_sms_list &&
+            self->priv->modem_dbus_skeleton &&
+            !g_cancellable_is_cancelled (mm_base_modem_peek_cancellable (modem)) &&
+            !mm_iface_modem_is_primary_sim_slot_switch_ongoing (MM_IFACE_MODEM (self)) &&
+            mm_gdbus_modem_get_primary_sim_slot (MM_GDBUS_MODEM (self->priv->modem_dbus_skeleton)) == ctx->slot &&
+            (ctx->source == mm_base_modem_peek_port_primary (modem) ||
+             ctx->source == mm_base_modem_peek_port_secondary (modem)) &&
+            mm_port_serial_is_open (MM_PORT_SERIAL (ctx->source)) &&
+            ctx->target == mm_base_modem_peek_best_at_port (modem, NULL));
+}
+
+static void
+sms_part_command (SmsPartContext      *ctx,
+                  const gchar         *command,
+                  guint                timeout,
+                  GAsyncReadyCallback  callback,
+                  gpointer             data)
+{
+    MMBaseModem *modem = MM_BASE_MODEM (ctx->self);
+
+    /* A serial command may wait behind unrelated traffic. Recheck right
+     * before its first byte, even when the storage is already locked. */
+    if (MM_IS_PORT_SERIAL_AT (ctx->target))
+        mm_base_modem_at_command_guarded (modem, command, timeout, sms_part_current, ctx, callback, data);
+    else {
+        /* AT-capable MBIM and QMI ports bypass the serial command queue. */
+        if (!ctx->non_serial_cancellable)
+            ctx->non_serial_cancellable = g_cancellable_new ();
+        mm_base_modem_at_command_full (modem, ctx->target, command, timeout, FALSE, FALSE,
+                                       ctx->non_serial_cancellable, callback, data);
+    }
+}
+
+static void
+sms_part_done (SmsPartContext *ctx)
+{
+    MMBroadbandModem *self = ctx->self;
+
+    g_assert (self->priv->sms_read == ctx);
+    self->priv->sms_read = NULL;
+    sms_part_free (ctx);
+    sms_part_next (self);
+}
 
 static void
 sms_part_ready (MMBroadbandModem *self,
-                GAsyncResult *res,
-                GTask *task)
+                GAsyncResult     *res,
+                SmsPartContext   *ctx)
 {
-    SmsPartContext *ctx;
-    MMSmsPart      *part;
-    MM3gppPduInfo  *info;
-    const gchar    *response;
-    GError         *error = NULL;
-
-    /* Always always always unlock mem1 storage. Warned you've been. */
-    mm_iface_modem_messaging_unlock_storages (MM_IFACE_MODEM_MESSAGING (self), TRUE, FALSE);
+    MMSmsPart         *part;
+    MM3gppPduInfo     *info;
+    const gchar       *response;
+    g_autoptr(GError)  error = NULL;
 
     response = mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, &error);
+    mm_iface_modem_messaging_unlock_storages (MM_IFACE_MODEM_MESSAGING (self), TRUE, FALSE);
+    if (!sms_part_current (ctx))
+        goto out;
     if (error) {
-        /* We're really ignoring this error afterwards, as we don't have a callback
-         * passed to the async operation, so just log the error here. */
-        mm_obj_warn (self, "couldn't retrieve SMS part: '%s'", error->message);
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
+        mm_obj_dbg (self, "couldn't retrieve SMS part");
+        goto out;
     }
-
-    ctx = g_task_get_task_data (task);
-
     info = mm_3gpp_parse_cmgr_read_response (response, ctx->idx, &error);
     if (!info) {
-        mm_obj_warn (self, "couldn't parse SMS part: '%s'", error->message);
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
+        mm_obj_dbg (self, "couldn't parse SMS part");
+        goto out;
     }
-
     part = mm_sms_part_3gpp_new_from_pdu (info->index, info->pdu, self, &error);
-    if (!part) {
-        /* Don't treat the error as critical */
-        mm_obj_dbg (self, "error parsing PDU (%d): %s", ctx->idx, error->message);
-        g_error_free (error);
-    } else {
-        mm_obj_dbg (self, "correctly parsed PDU (%d)", ctx->idx);
-        if (!mm_iface_modem_messaging_take_part (MM_IFACE_MODEM_MESSAGING (self),
-                                                 mm_broadband_modem_create_sms (MM_BROADBAND_MODEM (self)),
-                                                 part,
-                                                 MM_SMS_STATE_RECEIVED,
-                                                 self->priv->modem_messaging_sms_default_storage,
-                                                 &error)) {
-            /* Don't treat the error as critical */
-            mm_obj_dbg (self, "error adding SMS (%d): %s", ctx->idx, error->message);
-            g_error_free (error);
-        }
-    }
-
-    /* All done */
+    if (!part)
+        mm_obj_dbg (self, "couldn't parse SMS PDU");
+    else if (!mm_iface_modem_messaging_take_part (MM_IFACE_MODEM_MESSAGING (self),
+                                                  mm_broadband_modem_create_sms (self),
+                                                  part, MM_SMS_STATE_RECEIVED, ctx->storage, &error))
+        mm_obj_dbg (self, "couldn't add received SMS");
     mm_3gpp_pdu_info_free (info);
-    g_task_return_boolean (task, TRUE);
-    g_object_unref (task);
+out:
+    sms_part_done (ctx);
 }
 
 static void
 indication_lock_storages_ready (MMIfaceModemMessaging *messaging,
                                 GAsyncResult          *res,
-                                GTask                 *task)
+                                SmsPartContext        *ctx)
 {
-    SmsPartContext *ctx;
-    gchar *command;
-    GError *error = NULL;
+    g_autofree gchar *command = NULL;
 
-    if (!mm_iface_modem_messaging_lock_storages_finish (messaging, res, &error)) {
-        /* TODO: we should either make this lock() never fail, by automatically
-         * retrying after some time, or otherwise retry here. */
-        g_task_return_error (task, error);
-        g_object_unref (task);
+    if (!modem_messaging_lock_storages_finish (messaging, res, NULL)) {
+        sms_part_done (ctx);
         return;
     }
-
-    /* Storage now set and locked */
-
-    /* Retrieve the message */
-    ctx = g_task_get_task_data (task);
-    command = g_strdup_printf ("+CMGR=%d", ctx->idx);
-    mm_base_modem_at_command (MM_BASE_MODEM (messaging),
-                              command,
-                              10,
-                              FALSE,
-                              (GAsyncReadyCallback)sms_part_ready,
-                              task);
-    g_free (command);
+    if (!sms_part_current (ctx)) {
+        mm_iface_modem_messaging_unlock_storages (messaging, TRUE, FALSE);
+        sms_part_done (ctx);
+        return;
+    }
+    command = g_strdup_printf ("+CMGR=%u", ctx->idx);
+    sms_part_command (ctx, command, 10, (GAsyncReadyCallback) sms_part_ready, ctx);
 }
 
 static void
-cmti_received (MMPortSerialAt *port,
-               GMatchInfo *info,
-               MMBroadbandModem *self)
+sms_part_next (MMBroadbandModem *self)
 {
     SmsPartContext *ctx;
-    GTask *task;
-    guint idx = 0;
-    MMSmsStorage storage;
-    gchar *str;
 
-    if (!mm_get_uint_from_match_info (info, 2, &idx))
+    if (self->priv->sms_read || self->priv->mem1_storage_locked)
         return;
 
-    /* The match info gives us in which storage the index applies */
+    while ((ctx = g_queue_pop_head (&self->priv->sms_pending))) {
+        if (!sms_part_current (ctx) ||
+            mm_sms_list_has_part (self->priv->modem_messaging_sms_list, ctx->storage, ctx->idx)) {
+            sms_part_free (ctx);
+            continue;
+        }
+        self->priv->sms_read = ctx;
+        lock_storages (MM_IFACE_MODEM_MESSAGING (self), ctx->storage, MM_SMS_STORAGE_UNKNOWN,
+                       ctx, (GAsyncReadyCallback) indication_lock_storages_ready, ctx);
+        break;
+    }
+}
+
+static void
+cmti_received (MMPortSerialAt   *port,
+               GMatchInfo       *info,
+               MMBroadbandModem *self)
+{
+    SmsPartContext    *ctx;
+    MMIfacePortAt     *target;
+    guint              idx;
+    MMSmsStorage       storage;
+    g_autofree gchar  *str = NULL;
+    GList             *l;
+
+    if (!self->priv->sms_indications_enabled || !self->priv->modem_messaging_sms_list ||
+        !self->priv->modem_dbus_skeleton || !mm_get_uint_from_match_info (info, 2, &idx) ||
+        idx == SMS_PART_INVALID_INDEX)
+        return;
     str = mm_get_string_unquoted_from_match_info (info, 1);
     storage = mm_common_get_sms_storage_from_string (str, NULL);
-    if (storage == MM_SMS_STORAGE_UNKNOWN) {
-        mm_obj_dbg (self, "skipping CMTI indication, unknown storage '%s' reported", str);
-        g_free (str);
+    if (storage == MM_SMS_STORAGE_UNKNOWN ||
+        mm_sms_list_has_part (self->priv->modem_messaging_sms_list, storage, idx))
+        return;
+
+    ctx = self->priv->sms_read;
+    if (ctx && !ctx->cancelled && ctx->idx == idx && ctx->storage == storage)
+        return;
+    for (l = self->priv->sms_pending.head; l; l = l->next) {
+        ctx = l->data;
+        if (ctx->idx == idx && ctx->storage == storage)
+            return;
+    }
+    if (self->priv->sms_pending.length >= MAX_PENDING_SMS_PARTS) {
+        mm_obj_dbg (self, "SMS indication queue full");
         return;
     }
-    g_free (str);
-
-    /* Don't signal multiple times if there are multiple CMTI notifications for a message */
-    if (mm_sms_list_has_part (self->priv->modem_messaging_sms_list,
-                              storage,
-                              idx)) {
-        mm_obj_dbg (self, "skipping CMTI indication, part already processed");
+    target = mm_base_modem_peek_best_at_port (MM_BASE_MODEM (self), NULL);
+    if (!target)
         return;
-    }
-
-    ctx = g_new (SmsPartContext, 1);
+    ctx = g_new0 (SmsPartContext, 1);
+    ctx->self = self;
+    ctx->source = g_object_ref (port);
+    ctx->target = g_object_ref (target);
+    ctx->slot = mm_gdbus_modem_get_primary_sim_slot (MM_GDBUS_MODEM (self->priv->modem_dbus_skeleton));
+    ctx->storage = storage;
     ctx->idx = idx;
-
-    task = g_task_new (self, NULL, NULL, NULL);
-    g_task_set_task_data (task, ctx, g_free);
-
-    /* First, request to set the proper storage to read from */
-    mm_iface_modem_messaging_lock_storages (MM_IFACE_MODEM_MESSAGING (self),
-                                            storage,
-                                            MM_SMS_STORAGE_UNKNOWN,
-                                            (GAsyncReadyCallback)indication_lock_storages_ready,
-                                            task);
+    if (!sms_part_current (ctx)) {
+        sms_part_free (ctx);
+        return;
+    }
+    g_queue_push_tail (&self->priv->sms_pending, ctx);
+    sms_part_next (self);
 }
 
 static void
@@ -7678,6 +7787,8 @@ set_messaging_unsolicited_events_handlers (MMIfaceModemMessaging *self,
     guint              i;
     GTask             *task;
 
+    sms_parts_reset (MM_BROADBAND_MODEM (self));
+    MM_BROADBAND_MODEM (self)->priv->sms_indications_enabled = enable;
     cmti_regex = mm_3gpp_cmti_regex_get ();
     cds_regex = mm_3gpp_cds_regex_get ();
     ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
@@ -13897,6 +14008,8 @@ set_property (GObject *object,
 
     switch (prop_id) {
     case PROP_MODEM_DBUS_SKELETON:
+        if (self->priv->modem_dbus_skeleton != g_value_get_object (value))
+            sms_parts_reset (self);
         g_clear_object (&self->priv->modem_dbus_skeleton);
         self->priv->modem_dbus_skeleton = g_value_dup_object (value);
         break;
@@ -13929,6 +14042,8 @@ set_property (GObject *object,
         self->priv->modem_location_dbus_skeleton = g_value_dup_object (value);
         break;
     case PROP_MODEM_MESSAGING_DBUS_SKELETON:
+        if (self->priv->modem_messaging_dbus_skeleton != g_value_get_object (value))
+            sms_parts_reset (self);
         g_clear_object (&self->priv->modem_messaging_dbus_skeleton);
         self->priv->modem_messaging_dbus_skeleton = g_value_dup_object (value);
         break;
@@ -13957,6 +14072,8 @@ set_property (GObject *object,
         self->priv->modem_sar_dbus_skeleton = g_value_dup_object (value);
         break;
     case PROP_MODEM_SIM:
+        if (self->priv->modem_sim != g_value_get_object (value))
+            sms_parts_reset (self);
         g_clear_object (&self->priv->modem_sim);
         self->priv->modem_sim = g_value_dup_object (value);
         break;
@@ -13970,6 +14087,8 @@ set_property (GObject *object,
         break;
     case PROP_MODEM_STATE:
         self->priv->modem_state = g_value_get_enum (value);
+        if (self->priv->modem_state < MM_MODEM_STATE_ENABLING)
+            sms_parts_reset (self);
         break;
     case PROP_MODEM_3GPP_REGISTRATION_STATE:
         self->priv->modem_3gpp_registration_state = g_value_get_enum (value);
@@ -14009,6 +14128,8 @@ set_property (GObject *object,
         self->priv->modem_cdma_evdo_network_supported = g_value_get_boolean (value);
         break;
     case PROP_MODEM_MESSAGING_SMS_LIST:
+        if (self->priv->modem_messaging_sms_list != g_value_get_object (value))
+            sms_parts_reset (self);
         g_clear_object (&self->priv->modem_messaging_sms_list);
         self->priv->modem_messaging_sms_list = g_value_dup_object (value);
         break;
@@ -14286,6 +14407,8 @@ static void
 dispose (GObject *object)
 {
     MMBroadbandModem *self = MM_BROADBAND_MODEM (object);
+
+    sms_parts_reset (self);
 
     if (self->priv->modem_dbus_skeleton) {
         mm_iface_modem_shutdown (MM_IFACE_MODEM (object));
