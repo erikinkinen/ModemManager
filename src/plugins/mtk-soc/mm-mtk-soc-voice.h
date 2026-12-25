@@ -49,7 +49,17 @@ typedef struct {
     MMMtkSocQueryResult qos_result;
 } MMMtkSocVoice;
 
+/* Private CS offer and final progress events for one subscription. */
+typedef struct {
+    gint64 offered;
+    guint  index;
+    guint  releases[7];
+} MMMtkSocProgress;
+
 GRegex   *mm_mtk_soc_voice_eaic_regex (void);
+GRegex   *mm_mtk_soc_voice_release_regex (void);
+void      mm_mtk_soc_voice_release (MMMtkSocProgress *progress, GMatchInfo *info);
+gboolean  mm_mtk_soc_voice_released (const MMMtkSocProgress *progress, guint index, guint previous);
 gboolean  mm_mtk_soc_voice_parse_progress_mask (const gchar *response, guint *mask);
 gboolean  mm_mtk_soc_voice_parse_eaic (GMatchInfo *info, guint *index, guint *sequence);
 gboolean  mm_mtk_soc_voice_parse_incoming (const gchar *response, guint *index, gboolean *active);

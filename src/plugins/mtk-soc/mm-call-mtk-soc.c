@@ -24,6 +24,7 @@
 #include "mm-call-mtk-soc.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
+#include "mm-mtk-soc-eaic.h"
 #include "mm-mtk-soc-radio.h"
 #include "mm-mtk-soc-slots.h"
 #include "mm-mtk-soc-voice.h"
@@ -34,6 +35,7 @@ typedef struct {
     gboolean  dial_pending;
     gboolean  answer_requested;
     gboolean  answer_pending;
+    gint64    offered;
     GTask    *pending_hangup;
 } MMCallMtkSoc;
 
@@ -401,6 +403,80 @@ accept_call (MMBaseCall *self, GAsyncReadyCallback callback, gpointer data)
                                       (GAsyncReadyCallback) answered, task);
 }
 
+typedef struct {
+    MMPortSerialAt *port;
+    gint64          deadline;
+    gint64          offered;
+    guint           index;
+    guint           releases;
+    gboolean        dispatched;
+} DeclineContext;
+
+static void
+decline_context_free (DeclineContext *ctx)
+{
+    g_clear_object (&ctx->port);
+    g_free (ctx);
+}
+
+/* Preserve the private offer identity without assigning a public CLCC
+ * index prematurely. Empty list polls must leave an unlisted offer alone. */
+static gboolean
+decline_current (MMBaseModem *modem, MMBaseCall *self, DeclineContext *ctx)
+{
+    const MMMtkSocProgress *progress = mm_mtk_soc_eaic_progress (modem, FALSE);
+    guint index = mm_base_call_get_index (self);
+
+    return ctx->port && ctx->port == mm_base_modem_peek_port_primary (modem) &&
+           mm_base_modem_peek_best_at_port (modem, NULL) == MM_IFACE_PORT_AT (ctx->port) &&
+           !g_cancellable_is_cancelled (mm_base_modem_peek_cancellable (modem)) &&
+           (!index || !ctx->index || index == ctx->index) &&
+           ctx->offered == (progress ? progress->offered : 0);
+}
+
+static gboolean
+decline_dispatch (gpointer data)
+{
+    GTask *task = data;
+    DeclineContext *ctx = g_task_get_task_data (task);
+    MMBaseCall *self = g_task_get_source_object (task);
+    g_autoptr(MMBaseModem) modem = NULL;
+    const MMMtkSocProgress *progress;
+
+    g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    if (!still_ringing (self) || !decline_current (modem, self, ctx))
+        return FALSE;
+    /* Sample at the serial write, including retries after EAGAIN. A
+     * release received while queued cannot confirm this command. */
+    progress = mm_mtk_soc_eaic_progress (modem, FALSE);
+    if (progress && ctx->index && ctx->index <= G_N_ELEMENTS (progress->releases))
+        ctx->releases = progress->releases[ctx->index - 1];
+    ctx->dispatched = TRUE;
+    return TRUE;
+}
+
+static gboolean
+decline_confirmed (MMBaseModem *modem, GTask *task)
+{
+    MMBaseCall *self = g_task_get_source_object (task);
+    DeclineContext *ctx = g_task_get_task_data (task);
+    const MMMtkSocProgress *progress;
+
+    if (!ctx->dispatched || !decline_current (modem, self, ctx))
+        return FALSE;
+    if (mm_base_call_get_state (self) == MM_CALL_STATE_TERMINATED) {
+        g_autoptr(MMCallList) list = NULL;
+
+        /* A generic network end has reason UNKNOWN. The local ringing
+         * timer sets TERMINATED and cannot confirm the request. */
+        g_object_get (modem, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+        return list && !mm_call_list_has_ongoing_calls (list, FALSE) &&
+               mm_gdbus_call_get_state_reason (MM_GDBUS_CALL (self)) == MM_CALL_STATE_REASON_UNKNOWN;
+    }
+    progress = mm_mtk_soc_eaic_progress (modem, FALSE);
+    return mm_mtk_soc_voice_released (progress, ctx->index, ctx->releases) && still_ringing (self);
+}
+
 static void
 release_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
@@ -409,6 +485,9 @@ release_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 
     if (error)
         g_task_return_error (task, error);
+    else if (g_task_get_task_data (task) && !decline_confirmed (modem, task))
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "MediaTek SoC modem incoming offer changed during release");
     else if (!response || response[0])
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
                                  "MediaTek SoC modem call list not empty after hang-up");
@@ -436,27 +515,19 @@ released (MMBaseModem *modem, GAsyncResult *res, GTask *task)
  * the call. A pending call is invisible to CLCC, so require a separate
  * termination indication. A local ring timeout is not such an indication. */
 static gboolean
-network_released (MMBaseCall *self)
-{
-    return (mm_base_call_get_state (self) == MM_CALL_STATE_TERMINATED &&
-            mm_gdbus_call_get_state_reason (MM_GDBUS_CALL (self)) == MM_CALL_STATE_REASON_UNKNOWN);
-}
-
-static gboolean
 check_decline (GTask *task)
 {
     MMBaseCall *self = g_task_get_source_object (task);
-    gint64 *deadline = g_task_get_task_data (task);
+    DeclineContext *ctx = g_task_get_task_data (task);
+    g_autoptr(MMBaseModem) modem = NULL;
 
-    if (network_released (self)) {
-        g_autoptr(MMBaseModem) modem = NULL;
-
-        g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    g_object_get (self, MM_BASE_CALL_IFACE_MODEM_VOICE, &modem, NULL);
+    if (modem && g_get_monotonic_time () <= ctx->deadline && decline_confirmed (modem, task)) {
         mm_base_modem_at_command (modem, "+CLCC", 3, FALSE,
                                   (GAsyncReadyCallback) release_checked, task);
         return G_SOURCE_REMOVE;
     }
-    if (g_get_monotonic_time () < *deadline &&
+    if (g_get_monotonic_time () < ctx->deadline &&
         mm_base_call_get_state (self) == MM_CALL_STATE_RINGING_IN)
         return G_SOURCE_CONTINUE;
     g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
@@ -469,7 +540,7 @@ static void
 declined (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     g_autoptr(GError) error = NULL;
-    gint64 *deadline;
+    DeclineContext *ctx = g_task_get_task_data (task);
 
     mm_base_modem_at_command_finish (modem, res, &error);
     if (g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED)) {
@@ -477,9 +548,7 @@ declined (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         g_object_unref (task);
         return;
     }
-    deadline = g_new (gint64, 1);
-    *deadline = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
-    g_task_set_task_data (task, deadline, g_free);
+    ctx->deadline = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
     g_timeout_add (100, (GSourceFunc) check_decline, task);
 }
 
@@ -498,10 +567,21 @@ dispatch_hangup (GTask *task, gboolean answered_call)
         return;
     }
     /* CHUP returns OK but leaves an offered incoming call ringing. */
-    if (!answered_call && state == MM_CALL_STATE_RINGING_IN)
-        mm_base_modem_at_command_guarded (modem, "+CHLD=0", 3, still_ringing, self,
+    if (!answered_call && state == MM_CALL_STATE_RINGING_IN) {
+        const MMMtkSocProgress *progress = mm_mtk_soc_eaic_progress (modem, FALSE);
+        DeclineContext *ctx = g_new0 (DeclineContext, 1);
+
+        ctx->port = mm_base_modem_get_port_primary (modem);
+        ctx->offered = ((MMCallMtkSoc *) self)->offered;
+        ctx->index = mm_base_call_get_index (self);
+        if (ctx->offered && progress && ctx->offered == progress->offered)
+            ctx->index = progress->index;
+        else if (!ctx->offered && progress)
+            ctx->offered = progress->offered;
+        g_task_set_task_data (task, ctx, (GDestroyNotify) decline_context_free);
+        mm_base_modem_at_command_guarded (modem, "+CHLD=0", 3, decline_dispatch, task,
                                           (GAsyncReadyCallback) declined, task);
-    else
+    } else
         mm_base_modem_at_command_guarded (modem, "+CHUP", 5, still_current, self,
                                           (GAsyncReadyCallback) released, task);
 }
@@ -550,7 +630,16 @@ MMBaseCall *
 mm_call_mtk_soc_new (MMIfaceModemVoice *self, MMCallDirection direction, const gchar *number,
                     guint dtmf_tone_duration)
 {
-    return mm_call_at_new_for_type (mm_call_mtk_soc_get_type (), MM_BASE_MODEM (self), G_OBJECT (self),
+    MMBaseCall *call;
+
+    call = mm_call_at_new_for_type (mm_call_mtk_soc_get_type (), MM_BASE_MODEM (self), G_OBJECT (self),
                                     direction, number, dtmf_tone_duration,
                                     direction == MM_CALL_DIRECTION_OUTGOING, TRUE, TRUE);
+    if (direction == MM_CALL_DIRECTION_INCOMING) {
+        const MMMtkSocProgress *progress = mm_mtk_soc_eaic_progress (MM_BASE_MODEM (self), TRUE);
+
+        if (progress)
+            ((MMCallMtkSoc *) call)->offered = progress->offered;
+    }
+    return call;
 }

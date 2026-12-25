@@ -67,6 +67,43 @@ test_progress_mask (void)
 }
 
 static void
+test_release (void)
+{
+    static const gchar *invalid[] = {
+        "133", "4294967295", "0,133", "8,133", "1,1330", "1,132",
+        "1,133,invalid", "1,133,\"", "1,133,0,0,0,0,0,0,0,0,0",
+        "1,133\rAT", "1,133\nOK"
+    };
+    g_autoptr(GRegex) regex = mm_mtk_soc_voice_release_regex ();
+    g_autoptr(GMatchInfo) info = NULL;
+    MMMtkSocProgress progress = { 0 };
+    MMMtkSocProgress other = { 0 };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (invalid); i++) {
+        g_autofree gchar *line = g_strdup_printf ("\r\n+ECPI: %s\r\n", invalid[i]);
+
+        g_assert_false (g_regex_match (regex, line, 0, NULL));
+    }
+    g_assert_false (g_regex_match (regex, "\r\n+ECPI: 1,133", 0, NULL));
+    g_assert_true (g_regex_match (regex, "\r\n+ECPI: 1,133,0,0,1,0,\"\",129,,16\r\n", 0, &info));
+    mm_mtk_soc_voice_release (&progress, info);
+    g_assert_true (mm_mtk_soc_voice_released (&progress, 1, 0));
+    /* A stale release, another subscription or an invalid ID is not proof. */
+    g_assert_false (mm_mtk_soc_voice_released (&progress, 1, 1));
+    g_assert_false (mm_mtk_soc_voice_released (&other, 1, 0));
+    g_assert_false (mm_mtk_soc_voice_released (&other, 1, 1));
+    g_assert_false (mm_mtk_soc_voice_released (&progress, 0, 0));
+    g_assert_false (mm_mtk_soc_voice_released (&progress, 8, 0));
+    g_assert_false (mm_mtk_soc_voice_released (NULL, 1, 0));
+    g_clear_pointer (&info, g_match_info_free);
+    g_assert_true (g_regex_match (regex, "\r\n+ECPI:7, 133\r\n", 0, &info));
+    mm_mtk_soc_voice_release (&progress, info);
+    g_assert_true (mm_mtk_soc_voice_released (&progress, 7, 0));
+    g_assert_false (mm_mtk_soc_voice_released (&progress, 1, 1));
+}
+
+static void
 test_eaic (void)
 {
     static const gchar *invalid[] = {
@@ -422,6 +459,7 @@ main (int argc, char **argv)
     g_test_add_func ("/mtk-soc/network/apn", test_apn);
     g_test_add_func ("/mtk-soc/session/handshake", test_handshake);
     g_test_add_func ("/mtk-soc/voice/progress-mask", test_progress_mask);
+    g_test_add_func ("/mtk-soc/voice/release", test_release);
     g_test_add_func ("/mtk-soc/voice/eaic", test_eaic);
     g_test_add_func ("/mtk-soc/voice/incoming", test_incoming);
     g_test_add_func ("/mtk-soc/voice/modify", test_modify);

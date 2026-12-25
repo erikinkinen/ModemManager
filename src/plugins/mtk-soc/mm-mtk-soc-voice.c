@@ -48,6 +48,33 @@ mm_mtk_soc_voice_parse_progress_mask (const gchar *response, guint *mask)
 }
 
 GRegex *
+mm_mtk_soc_voice_release_regex (void)
+{
+    /* ECPI fields 1 and 2 identify the CS call and final release. Check
+     * the framing of optional fields without capturing caller details. */
+    return g_regex_new ("\\r\\n\\+ECPI: *([1-7]) *, *133"
+                        "(?: *, *(?:\\+?[0-9]{1,40}|\"[^\"\\\\\\r\\n]*\")?){0,8} *\\r\\n",
+                        G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+}
+
+void
+mm_mtk_soc_voice_release (MMMtkSocProgress *progress, GMatchInfo *info)
+{
+    g_autofree gchar *index = g_match_info_fetch (info, 1);
+    guint id;
+
+    if (number (index, G_N_ELEMENTS (progress->releases), &id) && id)
+        progress->releases[id - 1]++;
+}
+
+gboolean
+mm_mtk_soc_voice_released (const MMMtkSocProgress *progress, guint index, guint previous)
+{
+    return progress && index && index <= G_N_ELEMENTS (progress->releases) &&
+           progress->releases[index - 1] > previous;
+}
+
+GRegex *
 mm_mtk_soc_voice_eaic_regex (void)
 {
     /* Index, address, type, CS mode, sequence, optional forwarding

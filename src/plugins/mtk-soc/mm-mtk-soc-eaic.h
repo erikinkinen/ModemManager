@@ -17,6 +17,9 @@
 #define MM_MTK_SOC_EAIC_H
 
 #include "mm-iface-modem-voice.h"
+#include "mm-mtk-soc-voice.h"
+
+const MMMtkSocProgress *mm_mtk_soc_eaic_progress (MMBaseModem *modem, gboolean claim);
 
 void mm_mtk_soc_eaic_setup_port (MMBaseModem *modem);
 void mm_mtk_soc_eaic_voice_init (MMIfaceModemVoiceInterface *iface);

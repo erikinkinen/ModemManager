@@ -41,6 +41,8 @@ typedef struct {
     gboolean        enabled;
     gboolean        restore;
     MMPortSerialAt *restore_progress;
+    MMMtkSocProgress progress;
+    gboolean         claimed;
 } EaicHandler;
 
 typedef struct {
@@ -150,6 +152,9 @@ eaic_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
             return;
     }
     slot->current = unused;
+    handler->progress.offered = now;
+    handler->progress.index = unused < G_N_ELEMENTS (slot->history) ? index : 0;
+    handler->claimed = FALSE;
     if (unused == G_N_ELEMENTS (slot->history))
         return;
     offer = &slot->history[unused];
@@ -168,6 +173,33 @@ eaic_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
     mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (command_port),
                                               command, 2, eaic_reply_current, reply,
                                               (GAsyncReadyCallback) eaic_reply_ready, reply);
+}
+
+/* An unlisted CRING has no public call index. Associate the preceding
+ * EAIC offer at creation only, and never reuse it on a second call. */
+const MMMtkSocProgress *
+mm_mtk_soc_eaic_progress (MMBaseModem *modem, gboolean claim)
+{
+    MMPortSerialAt *port = mm_base_modem_peek_port_primary (modem);
+    EaicHandler *handler = port ? g_object_get_data (G_OBJECT (port), EAIC_HANDLER_KEY) : NULL;
+
+    if (!handler)
+        return NULL;
+    if (claim) {
+        if (handler->claimed || !handler->enabled || !handler->progress.index ||
+            g_get_monotonic_time () - handler->progress.offered > 3 * G_TIME_SPAN_SECOND)
+            return NULL;
+        handler->claimed = TRUE;
+    }
+    return &handler->progress;
+}
+
+static void
+release_received (MMPortSerialAt *port, GMatchInfo *info, gpointer user_data)
+{
+    EaicHandler *handler = user_data;
+
+    mm_mtk_soc_voice_release (&handler->progress, info);
 }
 
 void
@@ -197,6 +229,12 @@ mm_mtk_soc_eaic_setup_port (MMBaseModem *modem)
     regex = g_regex_new ("\\r\\n\\+ECPI: *[0-9]+ *,[^\\r\\n]*\\r\\n",
                          G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     mm_port_serial_at_add_unsolicited_msg_handler (port, regex, NULL, NULL, NULL);
+
+    /* The serial layer prepends new handlers. Observe final release
+     * before draining the remaining progress indications above. */
+    g_clear_pointer (&regex, g_regex_unref);
+    regex = mm_mtk_soc_voice_release_regex ();
+    mm_port_serial_at_add_unsolicited_msg_handler (port, regex, release_received, handler, NULL);
 }
 
 /* Mode 3 may report CRING on a fresh radio session while CLCC remains
@@ -289,6 +327,7 @@ mode_restored (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         handler->enabled = FALSE;
         handler->restore = FALSE;
         memset (handler->slots, 0, sizeof (handler->slots));
+        memset (&handler->progress, 0, sizeof (handler->progress));
     }
 
     if (g_async_result_is_tagged (G_ASYNC_RESULT (task), enable_done))
