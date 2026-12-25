@@ -42,8 +42,6 @@
 #include "mm-port-net.h"
 
 #define IMS_DEVICE MM_MT6293_IMS_DEVICE
-#define IMS_ENV MM_MT6293_IMS_DIR "/imsd.env"
-#define IMS_VOICE MM_MT6293_IMS_DIR "/voice"
 #define IMS_WATCH "mt6293-ims-voice"
 #define IMS_AT_BEARER "/run/imsd/at-bearer"
 #define IMS_OWNER "mt6293-ims-owner"
@@ -104,7 +102,7 @@ typedef struct {
     GSocket *control;
     gint64 deadline;
     gboolean disconnect;
-    gchar *proxies;
+    gchar *proxies[3];
     gchar *mapped_address;
     MMMtkGen93Inventory *inventory;
 } ImsOperation;
@@ -186,7 +184,10 @@ ims_context (ImsOperation *op, const gchar *str)
     b = mm_mtk_gen93_ims_address (second);
     if (!a && !b)
         return FALSE;
-    op->proxies = a && b && strcmp (a, b) ? g_strconcat (a, ",", b, NULL) : g_strdup (a ? a : b);
+    g_free (op->proxies[0]);
+    g_free (op->proxies[1]);
+    op->proxies[0] = g_strdup (a ? a : b);
+    op->proxies[1] = a && b && strcmp (a, b) ? g_strdup (b) : NULL;
     return TRUE;
 }
 
@@ -278,7 +279,8 @@ ims_operation_free (ImsOperation *op)
     g_clear_pointer (&op->activation, g_regex_unref);
     g_clear_error (&op->failure);
     g_clear_pointer (&op->inventory, mm_mtk_gen93_inventory_free);
-    g_free (op->proxies);
+    g_free (op->proxies[0]);
+    g_free (op->proxies[1]);
     g_free (op->mapped_address);
     g_free (op);
 }
@@ -291,6 +293,7 @@ typedef struct {
     MMPortSerialAt *port;
     GRegex         *event;
     MMMtkSocVoice   voice;
+    GVariant       *snapshot;
     guint           timer;
     gboolean        busy;
     gboolean        pending;
@@ -298,16 +301,28 @@ typedef struct {
     gboolean        stopped;
 } ImsVoiceMonitor;
 
-static void
-voice_publish (ImsVoiceMonitor *watch)
+/* Keep private metadata with its owner. No snapshot survives release or
+ * a daemon restart, even if a bearer object path is later reused. */
+GVariant *
+mm_mtk_gen93_ims_bearer (MMBaseModem *modem)
 {
-    g_autofree gchar *status = mm_mtk_soc_voice_status (&watch->voice);
+    ImsVoiceMonitor *watch = g_object_get_data (G_OBJECT (modem), IMS_WATCH);
 
-    /* Optional diagnostics must never prevent registration or leave a
-     * previous positive result behind on a failed update. */
-    if (!g_file_set_contents_full (IMS_VOICE, status, -1,
-                                   G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
-        g_unlink (IMS_VOICE);
+    if (watch && mm_mtk_gen93_ims_active (modem))
+        return g_variant_ref (watch->snapshot);
+    if (g_object_get_data (G_OBJECT (modem), IMS_OWNER))
+        return NULL; /* Activation, teardown or an unconfirmed release. */
+    return g_variant_ref_sink (g_variant_new ("(oss@as)", "/", "", "", g_variant_new_strv (NULL, 0)));
+}
+
+gchar *
+mm_mtk_gen93_ims_voice (MMBaseModem *modem)
+{
+    ImsVoiceMonitor *watch = g_object_get_data (G_OBJECT (modem), IMS_WATCH);
+
+    if (watch && mm_mtk_gen93_ims_active (modem))
+        return mm_mtk_soc_voice_status (&watch->voice);
+    return g_strdup ("");
 }
 
 static gboolean voice_check (gpointer data);
@@ -327,7 +342,6 @@ voice_event (MMPortSerialAt *port, GMatchInfo *info, gpointer data)
 
     if (!mm_mtk_soc_voice_event (&watch->voice, info))
         return;
-    voice_publish (watch);
     if (watch->busy)
         watch->pending = TRUE;
     else
@@ -360,7 +374,6 @@ voice_ready (MMBaseModem *modem, GAsyncResult *res, ImsVoiceMonitor *watch)
     }
     if (!mm_mtk_gen93_ims_active (modem)) {
         watch->voice.active = FALSE;
-        voice_publish (watch);
         return;
     }
     if (watch->pending) {
@@ -386,7 +399,6 @@ voice_ready (MMBaseModem *modem, GAsyncResult *res, ImsVoiceMonitor *watch)
             return;
         }
     }
-    voice_publish (watch);
     /* Gen93 reports changes via NW MODIFY but some configurations may
      * suppress URCs. Read back periodically, backing off on AT errors. */
     if (error || (!watch->voice.dedicated && watch->voice.context_result != MM_MTK_SOC_QUERY_OK))
@@ -403,7 +415,6 @@ voice_check (gpointer data)
     watch->timer = 0;
     if (!mm_mtk_gen93_ims_active (watch->modem)) {
         watch->voice.active = FALSE;
-        voice_publish (watch);
         return G_SOURCE_REMOVE;
     }
     watch->busy = TRUE;
@@ -424,25 +435,25 @@ voice_stop (ImsVoiceMonitor *watch)
     mm_port_serial_at_enable_unsolicited_msg_handler (watch->port, watch->event, FALSE);
     g_regex_unref (watch->event);
     g_object_unref (watch->port);
-    g_unlink (IMS_VOICE);
+    g_variant_unref (watch->snapshot);
     /* A pending command owns the last reference until its callback runs. */
     if (!watch->busy)
         g_free (watch);
 }
 
 static void
-voice_start (ImsOperation *op)
+voice_start (ImsOperation *op, const gchar *path, const gchar *local)
 {
     ImsVoiceMonitor *watch = g_new0 (ImsVoiceMonitor, 1);
 
     watch->modem = op->modem;
     watch->port = g_object_ref (op->primary);
     watch->event = mm_mtk_soc_voice_event_regex ();
+    watch->snapshot = g_variant_ref_sink (g_variant_new ("(oss^as)", path, IMS_DEVICE, local, op->proxies));
     watch->voice.primary = op->cid;
     watch->voice.primary_ebi = op->ebi;
     g_object_set_data_full (G_OBJECT (op->modem), IMS_WATCH, watch, (GDestroyNotify) voice_stop);
     mm_port_serial_at_add_unsolicited_msg_handler (watch->port, watch->event, voice_event, watch, NULL);
-    voice_publish (watch);
     voice_schedule (watch, 1000);
 }
 
@@ -450,7 +461,6 @@ static void
 ims_release (MMBaseModem *modem)
 {
     g_object_set_data (G_OBJECT (modem), IMS_WATCH, NULL);
-    g_unlink (IMS_ENV);
     g_object_set_data (G_OBJECT (modem), IMS_OWNER, NULL);
     g_object_unref (modem);
 }
@@ -483,7 +493,7 @@ ims_publish (GTask *task, const gchar *str)
     ImsOperation *op = g_task_get_task_data (task);
     GObject *bearer = g_task_get_source_object (task);
     g_autofree gchar *local = ims_local (op->cid, str, op->explicit_at);
-    g_autofree gchar *env = NULL;
+    const gchar *path = mm_base_bearer_get_path (MM_BASE_BEARER (bearer));
     g_autoptr(MMPortNet) port = NULL;
     g_autoptr(MMBearerIpConfig) config = NULL;
     MMBearerConnectResult *result;
@@ -499,9 +509,7 @@ ims_publish (GTask *task, const gchar *str)
     if (mm_mtk_gen93_has_peer (task) &&
         !mm_mtk_gen93_match_contexts (op->modem, task, op->inventory, TRUE))
         return FALSE;
-    env = g_strdup_printf ("DEV=" IMS_DEVICE "\nLOCAL=%s\nPCSCF_DISCOVERED=%s\nPCSCF_DISCOVERY=found\n",
-                           local, op->proxies);
-    if (!g_file_set_contents_full (IMS_ENV, env, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &op->failure))
+    if (!path || !g_variant_is_object_path (path))
         return FALSE;
 
     port = mm_port_net_new (IMS_DEVICE);
@@ -515,7 +523,7 @@ ims_publish (GTask *task, const gchar *str)
     ims_unwatch (op);
     mm_mtk_gen93_commit_context (task);
     g_object_set_data_full (bearer, IMS_SESSION, g_object_ref (op->modem), (GDestroyNotify) ims_release);
-    voice_start (op);
+    voice_start (op, path, local);
     g_signal_handlers_disconnect_by_func (bearer, ims_status_changed, NULL);
     g_signal_connect (bearer, "notify::" MM_BASE_BEARER_STATUS, G_CALLBACK (ims_status_changed), NULL);
     g_task_return_pointer (task, result, (GDestroyNotify) mm_bearer_connect_result_unref);
@@ -840,7 +848,6 @@ ims_released (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         op->step = op->disconnect ? DONE : UNSUBSCRIBE;
     } else {
         g_object_set_data (G_OBJECT (modem), IMS_WATCH, NULL);
-        g_unlink (IMS_ENV);
         op->step = UNSUBSCRIBE;
     }
     ims_dispatch (task);

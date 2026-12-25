@@ -18,10 +18,12 @@
 
 #include "mm-base-modem.h"
 
-typedef gboolean (*MMMtkSocImsActive) (MMBaseModem *modem);
+typedef struct {
+    gboolean  (*active) (MMBaseModem *modem);
+    GVariant *(*bearer) (MMBaseModem *modem);
+    gchar    *(*voice)  (MMBaseModem *modem);
+} MMMtkSocImsOps;
 
-void mm_mtk_soc_card_init (MMBaseModem       *modem,
-                           const gchar       *runtime_dir,
-                           MMMtkSocImsActive  ims_active);
+void mm_mtk_soc_card_init (MMBaseModem *modem, const MMMtkSocImsOps *ops);
 
 #endif

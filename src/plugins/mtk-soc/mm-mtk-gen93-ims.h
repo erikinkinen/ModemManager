@@ -28,5 +28,7 @@ void mm_mtk_gen93_ims_disconnect (MMBaseModem *modem, GTask *task, MMPort *port,
 
 gboolean mm_mtk_gen93_ims_owns (MMBaseModem *modem, GObject *bearer, gboolean rollback);
 gboolean mm_mtk_gen93_ims_active (MMBaseModem *modem);
+GVariant *mm_mtk_gen93_ims_bearer (MMBaseModem *modem);
+gchar *mm_mtk_gen93_ims_voice (MMBaseModem *modem);
 
 #endif

@@ -936,9 +936,15 @@ modem_iface_init (MMIfaceModemInterface *iface)
 static void
 setup_ports (MMBroadbandModem *self)
 {
+    static const MMMtkSocImsOps ops = {
+        .active = mm_mtk_gen93_ims_active,
+        .bearer = mm_mtk_gen93_ims_bearer,
+        .voice = mm_mtk_gen93_ims_voice,
+    };
+
     MM_BROADBAND_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->setup_ports (self);
     if (mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), FALSE))
-        mm_mtk_soc_card_init (MM_BASE_MODEM (self), MM_MT6293_IMS_DIR, mm_mtk_gen93_ims_active);
+        mm_mtk_soc_card_init (MM_BASE_MODEM (self), &ops);
     mm_mtk_soc_eaic_setup_port (MM_BASE_MODEM (self));
 }
 

@@ -807,6 +807,14 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-call-mtk-soc.c',
   )
 
+  sources += gnome.gdbus_codegen(
+    'mm-gdbus-mtk-ims',
+    sources: 'mtk-soc/org.freedesktop.ModemManager1.Modem.MtkIms.xml',
+    interface_prefix: 'org.freedesktop.ModemManager1.Modem.',
+    namespace: 'MmGdbus',
+    autocleanup: 'objects',
+  )
+
   plugins += {'plugin-mtk-soc': {
     'plugin': true,
     'module': {'sources': sources, 'include_directories': plugins_incs + [mtk_soc_inc], 'c_args': '-DMM_MODULE_NAME="mtk-soc"'},

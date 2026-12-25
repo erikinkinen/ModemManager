@@ -13,7 +13,7 @@
  * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
  */
 
-/* MediaTek SoC modem USIM for a native IMS client. One packet per connection.
+/* MediaTek SoC modem USIM for a native IMS client. One operation at a time.
  * A local client cannot select a file, choose an APDU or keep a channel.
  * Neither identity files nor PINs are needed here. */
 
@@ -21,13 +21,10 @@
 #define _GNU_SOURCE
 #endif
 #include <config.h>
-#include <glib-unix.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
 
+#include "mm-gdbus-mtk-ims.h"
+#include "mm-base-sim.h"
 #include "mm-mtk-soc-card.h"
 #include "mm-mtk-soc-slots.h"
 #include "mm-base-modem-at.h"
@@ -36,11 +33,6 @@
 #include "mm-log-object.h"
 
 #define CARD_TAG "mm-mtk-soc-card"
-
-enum {
-    USIM_PROBE = 1,
-    USIM_AUTH = 2,
-};
 
 typedef enum {
     DIRECTORY,
@@ -57,23 +49,19 @@ typedef struct {
     gchar *aid;
     guint channel;
     guint retries;
-    guint8 request[33];
-    guint8 answer[259];
+    gboolean authenticate;
+    guint8 challenge[16];
+    guint8 token[16];
+    guint8 answer[258];
     gsize answer_len;
 } Transfer;
 
 typedef struct {
-    MMBaseModem *modem; /* modem owns the listener */
-    gchar *runtime_dir;
-    struct sockaddr_un address;
-    MMMtkSocImsActive ims_active;
-    int listener;
-    int peer;
-    guint accept_id;
-    guint input_id;
-    guint timeout_id;
+    MMBaseModem *modem; /* Held during a transfer. */
+    const MMMtkSocImsOps *ops;
+    GDBusMethodInvocation *invocation;
+    gchar *sim;
     gboolean uncertain;
-    gboolean busy;
     Transfer transfer;
 } Card;
 
@@ -202,12 +190,12 @@ card_command (Transfer *transfer)
     case OPEN_CHANNEL:
         return g_strdup_printf ("+CCHO=\"%s\"", transfer->aid);
     case EXCHANGE:
-        if (transfer->request[0] == USIM_PROBE)
+        if (!transfer->authenticate)
             /* Select EF_UST with no FCI. Do not read any file content. */
             apdu = g_strdup_printf ("%02XA4000C026F38", cla);
         else {
-            g_autofree gchar *rand_hex = mm_utils_bin2hexstr (&transfer->request[1], 16);
-            g_autofree gchar *autn_hex = mm_utils_bin2hexstr (&transfer->request[17], 16);
+            g_autofree gchar *rand_hex = mm_utils_bin2hexstr (transfer->challenge, 16);
+            g_autofree gchar *autn_hex = mm_utils_bin2hexstr (transfer->token, 16);
 
             /* 3G security context only. No GSM authentication or key files. */
             apdu = g_strdup_printf ("%02X8800812210%s10%s", cla, rand_hex, autn_hex);
@@ -242,7 +230,7 @@ exchange_result (Transfer *transfer, const gchar *line)
     if ((count & 1) || strlen (hex) != count)
         return FALSE;
     data = mm_utils_hexstr2bin (hex, -1, &len, NULL);
-    if (!data || len < 2 || len >= sizeof (transfer->answer))
+    if (!data || len < 2 || len > sizeof (transfer->answer))
         return FALSE;
     /* Only follow data already made available by this exchange. Never
      * replay AUTHENTICATE on a timeout or length correction. */
@@ -255,13 +243,13 @@ exchange_result (Transfer *transfer, const gchar *line)
     }
     if (data[len - 2] != 0x90 || data[len - 1] != 0)
         return FALSE;
-    if (transfer->request[0] == USIM_AUTH) {
+    if (transfer->authenticate) {
         if (len < 3 || (data[0] != 0xdb && data[0] != 0xdc))
             return FALSE;
-        memcpy (&transfer->answer[1], data, len);
+        memcpy (transfer->answer, data, len);
         explicit_bzero (data, len);
         explicit_bzero (hex, count);
-        transfer->answer_len = len + 1;
+        transfer->answer_len = len;
     } else
         transfer->answer_len = 1;
     transfer->step = CLOSE_CHANNEL;
@@ -271,47 +259,38 @@ exchange_result (Transfer *transfer, const gchar *line)
 static gboolean
 card_allowed (Card *card)
 {
+    g_autoptr(MMBaseSim) sim = NULL;
     MMModemState state;
 
     if (!mm_base_modem_get_valid (card->modem) || card->uncertain ||
         !mm_mtk_soc_slots_exclusive (card->modem, TRUE))
         return FALSE;
-    g_object_get (card->modem, MM_IFACE_MODEM_STATE, &state, NULL);
-    if (card->transfer.request[0] == USIM_AUTH)
-        return state == MM_MODEM_STATE_CONNECTED && card->ims_active (card->modem);
+    g_object_get (card->modem, MM_IFACE_MODEM_STATE, &state, MM_IFACE_MODEM_SIM, &sim, NULL);
+    if (!sim || g_strcmp0 (mm_base_sim_get_path (sim), card->sim))
+        return FALSE;
+    if (card->transfer.authenticate)
+        return state == MM_MODEM_STATE_CONNECTED && card->ops->active (card->modem);
     return state == MM_MODEM_STATE_REGISTERED || state == MM_MODEM_STATE_CONNECTED;
-}
-
-static void
-drop_peer (Card *card)
-{
-    if (card->timeout_id)
-        g_source_remove (card->timeout_id);
-    if (card->input_id)
-        g_source_remove (card->input_id);
-    card->input_id = card->timeout_id = 0;
-    if (card->peer >= 0)
-        close (card->peer);
-    card->peer = -1;
 }
 
 static void
 finish_request (Card *card, gboolean success)
 {
     Transfer *transfer = &card->transfer;
-    const guint8 unavailable = 1;
+    GDBusMethodInvocation *invocation = g_steal_pointer (&card->invocation);
 
-    if (card->peer >= 0) {
-        if (success && transfer->answer_len && card_allowed (card))
-            send (card->peer, transfer->answer, transfer->answer_len, MSG_NOSIGNAL);
-        else
-            send (card->peer, &unavailable, 1, MSG_NOSIGNAL);
-    }
-    drop_peer (card);
+    if (!success || !transfer->answer_len || !card_allowed (card))
+        g_dbus_method_invocation_return_error_literal (invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+                                                       "USIM operation unavailable");
+    else if (transfer->authenticate)
+        g_dbus_method_invocation_return_value (
+            invocation, g_variant_new ("(@ay)", g_variant_new_fixed_array (
+                G_VARIANT_TYPE_BYTE, transfer->answer, transfer->answer_len, 1)));
+    else
+        g_dbus_method_invocation_return_value (invocation, NULL);
+    g_clear_pointer (&card->sim, g_free);
     g_free (transfer->aid);
     explicit_bzero (transfer, sizeof (*transfer));
-    card->busy = FALSE;
-    /* Acquired by receive_request(), held throughout all AT callbacks. */
     g_object_unref (card->modem);
 }
 
@@ -351,7 +330,7 @@ command_ready (MMBaseModem *modem, GAsyncResult *res, Card *card)
     default:
         g_assert_not_reached ();
     }
-    if (!ok || card->peer < 0 || !card_allowed (card)) {
+    if (!ok || !card_allowed (card)) {
         if (!transfer->channel) {
             finish_request (card, FALSE);
             return;
@@ -370,125 +349,111 @@ send_command (Card *card)
     mm_base_modem_at_command (card->modem, command, 5, FALSE, (GAsyncReadyCallback) command_ready, card);
 }
 
+/* GDBus runs this signal in a worker. Verify the unique sender on the
+ * invocation's bus even when the daemon uses a permissive bus policy.
+ * Do not consult mutable modem state outside the main context. */
 static gboolean
-receive_request (int fd, GIOCondition condition, gpointer user_data)
+authorize (GDBusInterfaceSkeleton *skeleton, GDBusMethodInvocation *invocation, gpointer unused)
 {
-    Card *card = user_data;
+    const gchar *sender = g_dbus_method_invocation_get_sender (invocation);
+    g_autoptr(GVariant) result = NULL;
+    guint32 uid;
+
+    if (sender && g_dbus_is_unique_name (sender))
+        result = g_dbus_connection_call_sync (
+            g_dbus_method_invocation_get_connection (invocation),
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetConnectionUnixUser",
+            g_variant_new ("(s)", sender), G_VARIANT_TYPE ("(u)"),
+            G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, NULL, NULL);
+    if (result) {
+        g_variant_get (result, "(u)", &uid);
+        if (!uid)
+            return TRUE;
+    }
+    g_dbus_method_invocation_return_error_literal (invocation, G_DBUS_ERROR,
+                                                   G_DBUS_ERROR_ACCESS_DENIED, "Root required");
+    return FALSE;
+}
+
+static gboolean
+start_request (MMBaseModem *modem, GDBusMethodInvocation *invocation, const gchar *sim,
+               GVariant *challenge, GVariant *token)
+{
+    Card *card = g_object_get_data (G_OBJECT (modem), CARD_TAG);
     Transfer *transfer = &card->transfer;
-    ssize_t size;
 
-    card->input_id = 0;
-    g_source_remove (card->timeout_id);
-    card->timeout_id = 0;
-    size = recv (fd, transfer->request, sizeof (transfer->request), MSG_TRUNC);
-    if (!(condition & G_IO_IN) ||
-        !((size == 1 && transfer->request[0] == USIM_PROBE) ||
-          (size == 33 && transfer->request[0] == USIM_AUTH)) || !card_allowed (card)) {
-        const guint8 unavailable = 1;
-
-        send (fd, &unavailable, 1, MSG_NOSIGNAL);
-        explicit_bzero (transfer, sizeof (*transfer));
-        drop_peer (card);
-        return G_SOURCE_REMOVE;
+    if (card->invocation) {
+        g_dbus_method_invocation_return_error_literal (invocation, G_DBUS_ERROR,
+                                                       G_DBUS_ERROR_FAILED, "USIM busy");
+        return TRUE;
     }
-    card->busy = TRUE;
-    g_object_ref (card->modem);
-    transfer->record = 1;
-    transfer->step = DIRECTORY;
-    send_command (card);
-    return G_SOURCE_REMOVE;
+    if (challenge) {
+        if (g_variant_n_children (challenge) != 16 || g_variant_n_children (token) != 16) {
+            g_dbus_method_invocation_return_error_literal (invocation, G_DBUS_ERROR,
+                                                           G_DBUS_ERROR_INVALID_ARGS, "Invalid AKA input size");
+            return TRUE;
+        }
+        transfer->authenticate = TRUE;
+        memcpy (transfer->challenge, g_variant_get_data (challenge), 16);
+        memcpy (transfer->token, g_variant_get_data (token), 16);
+    }
+    card->sim = g_strdup (sim);
+    card->invocation = invocation;
+    g_object_ref (modem);
+    if (!card_allowed (card))
+        finish_request (card, FALSE);
+    else {
+        transfer->record = 1;
+        transfer->step = DIRECTORY;
+        send_command (card);
+    }
+    return TRUE;
 }
 
 static gboolean
-peer_timeout (gpointer user_data)
+probe_sim (MmGdbusMtkIms *iface, GDBusMethodInvocation *invocation,
+           const gchar *sim, MMBaseModem *modem)
 {
-    Card *card = user_data;
-
-    card->timeout_id = 0;
-    drop_peer (card);
-    return G_SOURCE_REMOVE;
+    return start_request (modem, invocation, sim, NULL, NULL);
 }
 
 static gboolean
-accept_peer (int fd, GIOCondition condition, gpointer user_data)
+authenticate (MmGdbusMtkIms *iface, GDBusMethodInvocation *invocation, const gchar *sim,
+              GVariant *challenge, GVariant *token, MMBaseModem *modem)
 {
-    Card *card = user_data;
-    struct ucred peer;
-    socklen_t len = sizeof (peer);
-    int client;
-
-    client = accept4 (fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (client < 0)
-        return G_SOURCE_CONTINUE;
-    if (card->busy || card->peer >= 0 ||
-        getsockopt (client, SOL_SOCKET, SO_PEERCRED, &peer, &len) || len != sizeof (peer) || peer.uid) {
-        close (client);
-        return G_SOURCE_CONTINUE;
-    }
-    card->peer = client;
-    card->timeout_id = g_timeout_add_seconds (2, peer_timeout, card);
-    card->input_id = g_unix_fd_add (client, G_IO_IN | G_IO_ERR | G_IO_HUP, receive_request, card);
-    return G_SOURCE_CONTINUE;
+    return start_request (modem, invocation, sim, challenge, token);
 }
 
-static void
-card_stop (Card *card)
+static gboolean
+get_bearer (MmGdbusMtkIms *iface, GDBusMethodInvocation *invocation, MMBaseModem *modem)
 {
-    drop_peer (card);
-    if (card->accept_id)
-        g_source_remove (card->accept_id);
-    card->accept_id = 0;
-    if (card->listener >= 0) {
-        close (card->listener);
-        unlink (card->address.sun_path);
-        card->listener = -1;
-    }
+    Card *card = g_object_get_data (G_OBJECT (modem), CARD_TAG);
+    g_autoptr(GVariant) value = mm_base_modem_get_valid (modem) ? card->ops->bearer (modem) : NULL;
+
+    if (!value)
+        g_dbus_method_invocation_return_error_literal (invocation, G_DBUS_ERROR,
+                                                       G_DBUS_ERROR_FAILED, "IMS bearer changing");
+    else
+        g_dbus_method_invocation_return_value (invocation, value);
+    return TRUE;
 }
 
-static void
-card_free (Card *card)
+static gboolean
+get_voice (MmGdbusMtkIms *iface, GDBusMethodInvocation *invocation, MMBaseModem *modem)
 {
-    card_stop (card);
-    g_free (card->runtime_dir);
-    g_free (card);
-}
+    Card *card = g_object_get_data (G_OBJECT (modem), CARD_TAG);
+    g_autofree gchar *status = card->ops->voice (modem);
 
-static void
-valid_changed (MMBaseModem *modem, GParamSpec *pspec, Card *card)
-{
-    struct stat st;
-    int fd;
-
-    if (!mm_base_modem_get_valid (modem)) {
-        card_stop (card);
-        return;
-    }
-    if (card->listener >= 0 || lstat (card->runtime_dir, &st) || !S_ISDIR (st.st_mode) ||
-        st.st_uid || (st.st_mode & 0777) != 0700)
-        return;
-    /* The private runtime directory is removed by systemd on daemon stop.
-     * Never replace another modem's socket. */
-    fd = socket (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0)
-        return;
-    if (bind (fd, (struct sockaddr *) &card->address, sizeof (card->address))) {
-        close (fd);
-        return;
-    }
-    card->listener = fd;
-    if (chmod (card->address.sun_path, 0600) || listen (fd, 1)) {
-        card_stop (card);
-        return;
-    }
-    card->accept_id = g_unix_fd_add (fd, G_IO_IN, accept_peer, card);
+    mm_gdbus_mtk_ims_complete_get_voice (iface, invocation, status);
+    return TRUE;
 }
 
 void
-mm_mtk_soc_card_init (MMBaseModem       *modem,
-                      const gchar       *runtime_dir,
-                      MMMtkSocImsActive  ims_active)
+mm_mtk_soc_card_init (MMBaseModem *modem, const MMMtkSocImsOps *ops)
 {
     MMPortSerialAt *primary = mm_base_modem_peek_port_primary (modem);
+    MmGdbusMtkIms *iface;
     Card *card;
 
     if (!primary)
@@ -497,17 +462,16 @@ mm_mtk_soc_card_init (MMBaseModem       *modem,
     mm_port_serial_at_disable_trace (primary);
     if (g_object_get_data (G_OBJECT (modem), CARD_TAG))
         return;
-    g_return_if_fail (runtime_dir && g_path_is_absolute (runtime_dir));
-    g_return_if_fail (strlen (runtime_dir) + sizeof ("/card") <= sizeof (card->address.sun_path));
-    g_return_if_fail (ims_active);
     card = g_new0 (Card, 1);
-    card->runtime_dir = g_strdup (runtime_dir);
-    card->address.sun_family = AF_UNIX;
-    g_snprintf (card->address.sun_path, sizeof (card->address.sun_path), "%s/card", runtime_dir);
-    card->ims_active = ims_active;
     card->modem = modem;
-    card->listener = card->peer = -1;
-    g_object_set_data_full (G_OBJECT (modem), CARD_TAG, card, (GDestroyNotify) card_free);
-    g_signal_connect (modem, "notify::" MM_BASE_MODEM_VALID, G_CALLBACK (valid_changed), card);
-    valid_changed (modem, NULL, card);
+    card->ops = ops;
+    g_object_set_data_full (G_OBJECT (modem), CARD_TAG, card, g_free);
+    iface = mm_gdbus_mtk_ims_skeleton_new ();
+    g_signal_connect (iface, "g-authorize-method", G_CALLBACK (authorize), NULL);
+    g_signal_connect_object (iface, "handle-probe-sim", G_CALLBACK (probe_sim), modem, 0);
+    g_signal_connect_object (iface, "handle-authenticate", G_CALLBACK (authenticate), modem, 0);
+    g_signal_connect_object (iface, "handle-get-bearer", G_CALLBACK (get_bearer), modem, 0);
+    g_signal_connect_object (iface, "handle-get-voice", G_CALLBACK (get_voice), modem, 0);
+    g_dbus_object_skeleton_add_interface (G_DBUS_OBJECT_SKELETON (modem), G_DBUS_INTERFACE_SKELETON (iface));
+    g_object_unref (iface);
 }
