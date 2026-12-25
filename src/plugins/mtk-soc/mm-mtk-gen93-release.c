@@ -248,6 +248,7 @@ typedef struct {
     ReleaseStep     step;
     gchar          *rows;
     MMPortSerialAt *primary;
+    MMPortSerialAt *agent;
     GRegex         *event;
     gboolean        stale;
     gboolean        dispatched;
@@ -264,6 +265,11 @@ stop_observing (Release *r)
         return;
     mm_port_serial_at_add_unsolicited_msg_handler (r->primary, r->event, NULL, NULL, NULL);
     mm_port_serial_at_enable_unsolicited_msg_handler (r->primary, r->event, FALSE);
+    if (r->agent) {
+        mm_port_serial_at_add_unsolicited_msg_handler (r->agent, r->event, NULL, NULL, NULL);
+        mm_port_serial_at_enable_unsolicited_msg_handler (r->agent, r->event, FALSE);
+        g_clear_object (&r->agent);
+    }
     g_clear_pointer (&r->event, g_regex_unref);
     g_clear_object (&r->primary);
 }
@@ -301,6 +307,7 @@ still_owned (gpointer data)
     MMBearerProperties *props;
 
     if (r->stale || mm_base_modem_peek_port_primary (modem) != r->primary ||
+        (r->agent && r->agent != mm_mtk_soc_slots_network (modem)) ||
         g_object_get_data (r->holder, CONTEXT) != r->ctx)
         return FALSE;
     owner = &r->ctx->owner;
@@ -476,6 +483,16 @@ mm_mtk_gen93_release_context (MMBaseModem         *modem,
     g_object_ref (r->primary);
     r->event = g_regex_new ("(?=\\r\\n\\+(?:CGEV|EIF|EIMSPDN):[^\\r\\n]*\\r\\n)", G_REGEX_RAW, 0, NULL);
     mm_port_serial_at_add_unsolicited_msg_handler (r->primary, r->event, release_event, r, NULL);
+    if (mm_mtk_soc_slots_dual (modem, FALSE)) {
+        MMPortSerialAt *agent = mm_mtk_soc_slots_network (modem);
+
+        if (!agent) {
+            unresolved (task);
+            return;
+        }
+        r->agent = g_object_ref (agent);
+        mm_port_serial_at_add_unsolicited_msg_handler (agent, r->event, release_event, r, NULL);
+    }
     command = g_strdup_printf ("+CGPADDR=%u", cid);
     mm_base_modem_at_command (modem, command, 5, FALSE, (GAsyncReadyCallback) release_ready, task);
 }

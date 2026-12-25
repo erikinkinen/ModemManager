@@ -29,6 +29,8 @@ MMMtkSocRadio *mm_mtk_soc_radio_take (GList *probes);
 void mm_mtk_soc_radio_unref (MMMtkSocRadio *self);
 void mm_mtk_soc_radio_bind (MMBaseModem *modem, MMMtkSocRadio *self, gboolean other);
 MMMtkSocMux *mm_mtk_soc_radio_mux (MMBaseModem *modem, gboolean *other);
+MMBaseModem *mm_mtk_soc_radio_peek_peer (MMBaseModem *modem);
+MMBaseModem *mm_mtk_soc_radio_peek_main (MMBaseModem *modem);
 void mm_mtk_soc_radio_iface_init (MMIfaceModemInterface *iface);
 
 #endif

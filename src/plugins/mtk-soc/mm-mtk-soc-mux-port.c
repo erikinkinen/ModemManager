@@ -24,7 +24,8 @@ mm_mtk_soc_mux_open_port (MMMtkSocMux *mux, guint endpoint, GError **error)
 {
     g_autoptr(MMPortSerialAt) port = NULL;
     g_autofree char *name = NULL;
-    static const char *names[] = { "at", "urc", "power", "at", "urc", "net", "net-urc", "voice", "voice" };
+    static const char *names[] = { "at", "urc", "power", "at", "urc", "net", "net-urc",
+                                   "voice", "voice", "packet", "packet" };
     guint bank;
     int fd;
 
@@ -37,7 +38,7 @@ mm_mtk_soc_mux_open_port (MMMtkSocMux *mux, guint endpoint, GError **error)
     }
     bank = mm_mtk_soc_mux_bank (mux);
     if (endpoint == MM_MTK_SOC_MUX_OTHER_AT || endpoint == MM_MTK_SOC_MUX_OTHER_URC ||
-        endpoint == MM_MTK_SOC_MUX_OTHER_VOICE_AT)
+        endpoint == MM_MTK_SOC_MUX_OTHER_VOICE_AT || endpoint == MM_MTK_SOC_MUX_OTHER_PACKET_AT)
         bank = 3 - bank;
     name = g_strdup_printf ("mt6293-cmux-%u-%s", bank, names[endpoint]);
     port = g_object_new (MM_TYPE_PORT_SERIAL_AT,

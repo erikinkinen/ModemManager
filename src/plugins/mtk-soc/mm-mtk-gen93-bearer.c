@@ -48,6 +48,11 @@ G_DEFINE_TYPE (MMBearerMtkGen93, mm_bearer_mtk_gen93, MM_TYPE_BROADBAND_BEARER)
 typedef struct {
     MMPort *port;
     MMPortSerialAt *primary;
+    MMPortSerialAt *agent;
+    MMPortSerialAt *packet;
+    MMPortSerialAt *standby;
+    guint check;
+    gchar *packet_rows;
     GRegex *event;
     GRegex *ifup;
     guint transaction;
@@ -74,6 +79,10 @@ activation_free (Activation *act)
 {
     g_free (act->apn);
     g_free (act->offered_ip);
+    g_free (act->packet_rows);
+    g_clear_object (&act->agent);
+    g_clear_object (&act->packet);
+    g_clear_object (&act->standby);
     g_clear_pointer (&act->ifup, g_regex_unref);
     g_free (act->ip);
     g_free (act->dns1);
@@ -91,7 +100,7 @@ network_allowed (MMBaseModem *modem, Activation *act)
     MMModem3gppRegistrationState state;
 
     g_object_get (modem, MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &state, NULL);
-    return mm_mtk_soc_slots_exclusive (modem, TRUE) &&
+    return mm_mtk_soc_packet_available (modem) &&
            mm_mtk_soc_registration_allowed (state, act->allow_roaming);
 }
 
@@ -228,11 +237,128 @@ data_local (guint expected, const gchar *str, gboolean explicit_at)
     return g_match_info_fetch (info, 2);
 }
 
+static gboolean
+packet_current (gpointer data)
+{
+    GTask *task = data;
+    Activation *act = g_task_get_task_data (task);
+    MMBaseModem *modem = g_object_get_data (G_OBJECT (task), MM_MTK_SOC_MUTATION_MODEM);
+    MMBaseModem *peer = mm_mtk_soc_radio_peek_peer (modem);
+
+    return peer && mm_mtk_soc_slots_packet (modem) == act->packet &&
+           mm_mtk_soc_slots_packet (peer) == act->standby && mm_mtk_soc_slots_network (modem) == act->agent &&
+           !g_cancellable_is_cancelled (g_task_get_cancellable (task)) &&
+           mm_mtk_gen93_peer_current (modem, task) && mapping_matches (act) && network_allowed (modem, act);
+}
+
+static void
+confirm_interface (MMBaseModem *modem, GTask *task)
+{
+    Activation *act = g_task_get_task_data (task);
+    g_autofree gchar *command = NULL;
+
+    command = g_strdup_printf ("+EIF=%u,\"ifst\",\"up\",1", act->transaction);
+    if (mm_mtk_soc_radio_enabled ()) {
+        MMPortSerialAt *net = mm_mtk_soc_slots_network (modem);
+
+        if (!net) {
+            rollback (modem, task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                       "Lost MT6293 network agent"));
+            return;
+        }
+        if (act->packet)
+            mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (net), command, 10,
+                                                      packet_current, task, (GAsyncReadyCallback) confirmed, task);
+        else
+            mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (net), command, 10, FALSE, FALSE, NULL,
+                                           (GAsyncReadyCallback) confirmed, task);
+    } else
+        mm_base_modem_at_command (modem, command, 10, FALSE, (GAsyncReadyCallback) confirmed, task);
+}
+
+/* The network agent supplies an interface ID and address, but no SIM
+ * identity. Verify the complete PDN on the requested packet channel
+ * and require the standby channel to be detached and empty. */
+typedef enum {
+    CHECK_STANDBY_ATTACH,
+    CHECK_STANDBY_ROWS,
+    CHECK_STANDBY_STATES,
+    CHECK_ATTACH,
+    CHECK_ROWS,
+    CHECK_STATES,
+    CHECK_ADDRESS,
+} PacketCheck;
+
+static void check_packet (MMBaseModem *modem, GTask *task);
+
+static void
+packet_checked (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    Activation *act = g_task_get_task_data (task);
+    const gchar *reply = mm_base_modem_at_command_finish (modem, res, NULL);
+    g_autoptr(MMMtkGen93Inventory) inventory = NULL;
+    g_autofree gchar *address = NULL;
+    gboolean ok = FALSE;
+
+    if (packet_current (task) && reply && strnlen (reply, 4097) <= 4096) {
+        switch (act->check) {
+        case CHECK_STANDBY_ATTACH:
+            ok = g_str_equal (reply, "+CGATT: 0");
+            break;
+        case CHECK_STANDBY_ROWS:
+            ok = !*reply;
+            break;
+        case CHECK_STANDBY_STATES:
+            ok = mm_mtk_gen93_inventory_idle (reply);
+            break;
+        case CHECK_ATTACH:
+            ok = g_str_equal (reply, "+CGATT: 1");
+            break;
+        case CHECK_ROWS:
+            act->packet_rows = g_strdup (reply);
+            ok = !!*reply;
+            break;
+        case CHECK_STATES:
+            inventory = mm_mtk_gen93_inventory_parse (act->packet_rows, reply);
+            ok = inventory && mm_mtk_gen93_match_contexts (modem, task, inventory, TRUE);
+            break;
+        case CHECK_ADDRESS:
+            address = data_local (act->aid, reply, TRUE);
+            ok = address && !g_strcmp0 (address, act->ip);
+            break;
+        default:
+            g_assert_not_reached ();
+        }
+    }
+    if (!ok) {
+        rollback (modem, task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                            "MT6293 packet subscription mismatch at step %u", act->check));
+        return;
+    }
+    if (act->check == CHECK_ADDRESS)
+        confirm_interface (modem, task);
+    else {
+        act->check++;
+        check_packet (modem, task);
+    }
+}
+
+static void
+check_packet (MMBaseModem *modem, GTask *task)
+{
+    Activation *act = g_task_get_task_data (task);
+    MMPortSerialAt *port = act->check < CHECK_ATTACH ? act->standby : act->packet;
+    g_autofree gchar *address = g_strdup_printf ("+CGPADDR=%u", act->aid);
+    const gchar *queries[] = { "+CGATT?", "+CGCONTRDP", "+CGACT?", "+CGATT?", "+CGCONTRDP", "+CGACT?", address };
+
+    mm_base_modem_at_command_guarded_on_port (modem, MM_IFACE_PORT_AT (port), queries[act->check],
+                                              4, packet_current, task, (GAsyncReadyCallback) packet_checked, task);
+}
+
 static void
 ip_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     Activation *act = g_task_get_task_data (task);
-    g_autofree gchar *command = NULL;
     GError *error = NULL;
     g_autoptr(MMMtkGen93Inventory) inventory = NULL;
     const gchar *str = mm_mtk_gen93_has_peer (task) ?
@@ -255,19 +381,10 @@ ip_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
                                                    "Inconsistent data and IMS contexts"));
         return;
     }
-    command = g_strdup_printf ("+EIF=%u,\"ifst\",\"up\",1", act->transaction);
-    if (mm_mtk_soc_radio_enabled ()) {
-        MMPortSerialAt *net = mm_mtk_soc_slots_network (modem);
-
-        if (!net) {
-            rollback (modem, task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-                                                       "Lost MT6293 network agent"));
-            return;
-        }
-        mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (net), command, 10, FALSE, FALSE, NULL,
-                                       (GAsyncReadyCallback) confirmed, task);
-    } else
-        mm_base_modem_at_command (modem, command, 10, FALSE, (GAsyncReadyCallback) confirmed, task);
+    if (act->packet)
+        check_packet (modem, task);
+    else
+        confirm_interface (modem, task);
 }
 
 static void
@@ -312,8 +429,8 @@ finish_activation (MMBaseModem *modem, GTask *task, GError *error)
 
     mm_port_serial_at_add_unsolicited_msg_handler (act->primary, act->event, NULL, NULL, NULL);
     mm_port_serial_at_enable_unsolicited_msg_handler (act->primary, act->event, FALSE);
-    mm_port_serial_at_add_unsolicited_msg_handler (act->primary, act->ifup, NULL, NULL, NULL);
-    mm_port_serial_at_enable_unsolicited_msg_handler (act->primary, act->ifup, FALSE);
+    mm_port_serial_at_add_unsolicited_msg_handler (act->agent, act->ifup, NULL, NULL, NULL);
+    mm_port_serial_at_enable_unsolicited_msg_handler (act->agent, act->ifup, FALSE);
     if (error && act->aid != G_MAXUINT) {
         rollback (modem, task, error);
         return;
@@ -431,7 +548,7 @@ profile_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         act->transaction = G_MAXUINT;
         act->ifup = g_regex_new ("(?:^|\\r\\n)\\+EIF: *([0-9]+), *ifup, *1, *([0-9.]+), *[0-9]+(?:\\r\\n|$)",
                                  G_REGEX_RAW, 0, NULL);
-        mm_port_serial_at_add_unsolicited_msg_handler (act->primary, act->ifup,
+        mm_port_serial_at_add_unsolicited_msg_handler (act->agent, act->ifup,
                                                        (MMPortSerialAtUnsolicitedMsgFn) interface_up,
                                                        act, NULL);
         act->event = g_regex_new ("(?:^|\\r\\n)\\+CGEV: *ME PDN ACT ([0-9]+)(?:,[0-9]+)?(?:\\r\\n|$)",
@@ -692,6 +809,38 @@ network_agent_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
+configure_agent (MMBaseModem *modem, GTask *task)
+{
+    MMPortSerialAt *net = mm_mtk_soc_slots_network (modem);
+
+    if (!net) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Missing MT6293 network agent");
+        g_object_unref (task);
+        return;
+    }
+    mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (net), "+EIFCONFIG=3",
+                                   5, FALSE, FALSE, NULL, (GAsyncReadyCallback) network_agent_ready, task);
+}
+
+static void
+selected_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    Activation *act = g_task_get_task_data (task);
+    GError *error = NULL;
+
+    if (!g_task_propagate_boolean (G_TASK (res), &error))
+        g_task_return_error (task, error);
+    else if (!network_allowed (modem, act) || mm_mtk_soc_slots_network (modem) != act->agent ||
+             g_cancellable_is_cancelled (g_task_get_cancellable (task)))
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "Packet subscription changed");
+    else {
+        configure_agent (modem, task);
+        return;
+    }
+    g_object_unref (task);
+}
+
+static void
 connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *primary,
               MMPortSerialAt *secondary, GCancellable *cancellable,
               GAsyncReadyCallback callback, gpointer data)
@@ -701,7 +850,8 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     GTask *task = g_task_new (self, cancellable, callback, data);
     Activation *act;
 
-    if (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (modem), TRUE)) {
+    if (!mm_mtk_soc_packet_available (MM_BASE_MODEM (modem)) ||
+        (mm_mtk_gen93_is_ims_profile (props) && !mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (modem), TRUE))) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "Packet owner changed");
         g_object_unref (task);
         return;
@@ -726,7 +876,8 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
         g_object_unref (task);
         return;
     }
-    act->port = mm_base_modem_get_best_data_port (MM_BASE_MODEM (modem), MM_PORT_TYPE_NET);
+    act->port = mm_base_modem_get_best_data_port (mm_mtk_soc_radio_peek_main (MM_BASE_MODEM (modem)),
+                                                  MM_PORT_TYPE_NET);
     act->allow_roaming = mm_bearer_properties_get_allow_roaming (props);
     if (!act->port || !network_allowed (MM_BASE_MODEM (modem), act)) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
@@ -736,24 +887,26 @@ connect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem, MMPortSerialAt *
     }
     act->apn = g_strdup (apn);
     act->primary = g_object_ref (primary);
+    if (mm_mtk_soc_slots_dual (MM_BASE_MODEM (modem), TRUE)) {
+        MMBaseModem *base = MM_BASE_MODEM (modem);
+        MMBaseModem *peer = mm_mtk_soc_radio_peek_peer (base);
+
+        act->agent = g_object_ref (mm_mtk_soc_slots_network (base));
+        act->packet = g_object_ref (mm_mtk_soc_slots_packet (base));
+        act->standby = g_object_ref (mm_mtk_soc_slots_packet (peer));
+        mm_mtk_soc_select_packet (base, g_task_new (base, cancellable, (GAsyncReadyCallback) selected_ready, task));
+        return;
+    }
+    act->agent = g_object_ref (primary);
     /* A live IMS peer already configured the shared network agent. */
     if (mm_mtk_gen93_has_peer (task)) {
         mm_mtk_gen93_query_contexts (MM_BASE_MODEM (modem), task, FALSE, (GAsyncReadyCallback) data_peer_ready);
         return;
     }
-    if (mm_mtk_soc_radio_enabled ()) {
-        MMPortSerialAt *net = mm_mtk_soc_slots_network (MM_BASE_MODEM (modem));
-
-        if (!net) {
-            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Missing MT6293 network agent");
-            g_object_unref (task);
-            return;
-        }
-        mm_base_modem_at_command_full (MM_BASE_MODEM (modem), MM_IFACE_PORT_AT (net), "+EIFCONFIG=3",
-                                       5, FALSE, FALSE, NULL, (GAsyncReadyCallback) network_agent_ready, task);
-        return;
-    }
-    start_data_profile (MM_BASE_MODEM (modem), task);
+    if (mm_mtk_soc_radio_enabled ())
+        configure_agent (MM_BASE_MODEM (modem), task);
+    else
+        start_data_profile (MM_BASE_MODEM (modem), task);
 }
 
 static MMBearerConnectResult *
@@ -823,10 +976,10 @@ create_bearer (MMIfaceModem *self, MMBearerProperties *props,
                GAsyncReadyCallback callback, gpointer data)
 {
     if (mm_mtk_soc_radio_enabled () &&
-        (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE) ||
-         (!mm_mtk_gen93_ims_profile_allowed (props) && !ordinary_profile (props, FALSE)))) {
+        !((mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE) && mm_mtk_gen93_ims_profile_allowed (props)) ||
+          (mm_mtk_soc_packet_available (MM_BASE_MODEM (self)) && ordinary_profile (props, FALSE)))) {
         g_task_report_new_error (self, callback, data, create_bearer, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 "No exclusive MT6293 packet interface for this profile");
+                                 "No MT6293 packet interface for this profile");
         return;
     }
     g_async_initable_new_async (mm_bearer_mtk_gen93_get_type (), G_PRIORITY_DEFAULT, NULL,

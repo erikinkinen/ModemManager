@@ -30,4 +30,8 @@ typedef struct {
 
 gboolean mm_mtk_soc_begin_mutation (MMBaseModem *modem, GTask *task, gboolean require_idle);
 
+void mm_mtk_soc_select_packet (MMBaseModem *modem, GTask *task);
+
+gboolean mm_mtk_soc_packet_available (MMBaseModem *modem);
+
 #endif

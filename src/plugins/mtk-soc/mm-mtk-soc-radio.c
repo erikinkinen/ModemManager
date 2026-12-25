@@ -31,13 +31,14 @@ struct _MMMtkSocRadio {
     MMMtkSocMux      *mux;
     MMPortSerialAt   *control;
     GQueue            queue;
+    MMBaseModem      *modems[2]; /* Weak, both modems own the radio. */
 };
 
 /* Keep the original MT6293 environment variable for existing deployments. */
 gboolean
 mm_mtk_soc_radio_enabled (void)
 {
-    return g_getenv ("MM_MT6293_BANK") != NULL;
+    return g_strcmp0 (g_getenv ("MM_MT6293_BANK"), "off") != 0;
 }
 
 void
@@ -58,9 +59,31 @@ mm_mtk_soc_radio_unref (MMMtkSocRadio *self)
 void
 mm_mtk_soc_radio_bind (MMBaseModem *modem, MMMtkSocRadio *self, gboolean other)
 {
+    g_assert (!self->modems[other]);
+    self->modems[other] = modem;
+    g_object_add_weak_pointer (G_OBJECT (modem), (gpointer *) &self->modems[other]);
     self->refs++;
     g_object_set_data_full (G_OBJECT (modem), RADIO_KEY, self, (GDestroyNotify) mm_mtk_soc_radio_unref);
     g_object_set_data (G_OBJECT (modem), OTHER_KEY, GUINT_TO_POINTER (other));
+}
+
+MMBaseModem *
+mm_mtk_soc_radio_peek_peer (MMBaseModem *modem)
+{
+    MMMtkSocRadio *radio = g_object_get_data (G_OBJECT (modem), RADIO_KEY);
+
+    if (!radio)
+        return NULL;
+    return radio->modems[!g_object_get_data (G_OBJECT (modem), OTHER_KEY)];
+}
+
+/* Only the first object grabbed the physical CCMNI port. */
+MMBaseModem *
+mm_mtk_soc_radio_peek_main (MMBaseModem *modem)
+{
+    MMMtkSocRadio *radio = g_object_get_data (G_OBJECT (modem), RADIO_KEY);
+
+    return radio ? radio->modems[0] : modem;
 }
 
 MMMtkSocMux *
@@ -119,7 +142,7 @@ power_checked (MMPortSerialAt *port, GAsyncResult *res, GTask *task)
     g_autoptr(GError) error = NULL;
     g_autofree gchar *reply = mm_port_serial_at_command_finish (port, res, &error);
     const gchar *bank = g_getenv ("MM_MT6293_BANK");
-    gboolean automatic = !g_strcmp0 (bank, "auto");
+    gboolean automatic = !bank || !g_strcmp0 (bank, "auto");
     MMMtkSocRadio *radio;
     int fd;
 

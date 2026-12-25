@@ -23,6 +23,8 @@
  * as primary by MMBaseModem before load_sim_slots can publish anything. */
 MMPort   *mm_mtk_soc_slots_create_primary (MMBaseModem *self, GError **error);
 gboolean mm_mtk_soc_slots_exclusive (MMBaseModem *self, gboolean check_sim);
+gboolean mm_mtk_soc_slots_dual (MMBaseModem *self, gboolean check_sim);
+MMPortSerialAt *mm_mtk_soc_slots_packet (MMBaseModem *self);
 MMPortSerialAt *mm_mtk_soc_slots_network (MMBaseModem *self);
 MMPortSerialAt *mm_mtk_soc_slots_voice (MMBaseModem *self);
 void      mm_mtk_soc_slots_iface_init     (MMIfaceModemInterface *iface);

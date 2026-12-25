@@ -337,7 +337,14 @@ gboolean
 mm_mtk_soc_begin_mutation (MMBaseModem *modem, GTask *task, gboolean require_idle)
 {
     MMModemMtkSoc *self = (MMModemMtkSoc *) modem;
+    MMBaseModem *peer = mm_mtk_soc_radio_peek_peer (modem);
     gboolean busy = self->packet_mutation;
+
+    /* Both subscriptions use the same network agent and CCMNI queue.
+     * Reserve them before the first async operation. Never detach a
+     * sibling that is connecting, connected or still releasing its PDN. */
+    if (peer && (((MMModemMtkSoc *) peer)->packet_mutation || !mm_mtk_gen93_peer_current (peer, task)))
+        busy = TRUE;
 
     if (g_task_return_error_if_cancelled (task)) {
         g_object_unref (task);
@@ -400,7 +407,10 @@ refresh_packet_state (GTask *task)
 {
     MMIfaceModem3gpp *self = g_task_get_source_object (task);
 
-    mm_iface_modem_3gpp_run_registration_checks (self, (GAsyncReadyCallback) packet_state_checked, task);
+    if (g_task_return_error_if_cancelled (task))
+        g_object_unref (task);
+    else
+        mm_iface_modem_3gpp_run_registration_checks (self, (GAsyncReadyCallback) packet_state_checked, task);
     return G_SOURCE_REMOVE;
 }
 
@@ -421,8 +431,8 @@ packet_requested (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
-packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
-              GAsyncReadyCallback callback, gpointer data)
+request_packet (MMBaseModem *modem, MMModem3gppPacketServiceState state,
+                GAsyncReadyCallback callback, gpointer data)
 {
     static const MMBaseModemAtCommand detach[] = {
         { "+EGTYPE=5", 30, FALSE, mm_base_modem_response_processor_no_result_continue },
@@ -430,26 +440,96 @@ packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
         { NULL }
     };
 
-    GTask *task = g_task_new (self, NULL, callback, data);
-    PacketRequest *request;
-
-    if (state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED &&
-        !mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE)) {
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 "No exclusive MediaTek SoC modem packet interface for this profile");
-        g_object_unref (task);
-        return;
-    }
-    if (!mm_mtk_soc_begin_mutation (MM_BASE_MODEM (self), task, TRUE))
-        return;
-    request = g_new0 (PacketRequest, 1);
+    GTask *task = g_task_new (modem, mm_base_modem_peek_cancellable (modem), callback, data);
+    PacketRequest *request = g_new0 (PacketRequest, 1);
 
     request->expected = state;
     request->deadline = g_get_monotonic_time () + 40 * G_USEC_PER_SEC;
     g_task_set_task_data (task, request, g_free);
-    mm_base_modem_at_sequence (MM_BASE_MODEM (self),
+    mm_base_modem_at_sequence (modem,
                                state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED ? packet_attach : detach,
                                NULL, NULL, (GAsyncReadyCallback) packet_requested, task);
+}
+
+static void
+packet_done (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    if (!g_task_propagate_boolean (G_TASK (res), &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+standby_detached (MMBaseModem *peer, GAsyncResult *res, GTask *task)
+{
+    MMBaseModem *modem = g_task_get_source_object (task);
+    GError *error = NULL;
+
+    if (!g_task_propagate_boolean (G_TASK (res), &error))
+        g_task_return_error (task, error);
+    else if (!mm_mtk_soc_slots_dual (modem, TRUE) || mm_mtk_soc_radio_peek_peer (modem) != peer ||
+             g_cancellable_is_cancelled (g_task_get_cancellable (task)))
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "Packet selection interrupted");
+    else {
+        request_packet (modem, MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED,
+                        (GAsyncReadyCallback) packet_done, task);
+        return;
+    }
+    g_object_unref (task);
+}
+
+/* The caller holds the shared packet lease throughout both requests.
+ * LTE can report attachment even when EDALLOW still blocks activation.
+ * Always reassert data permission on the requested subscription. */
+void
+mm_mtk_soc_select_packet (MMBaseModem *modem, GTask *task)
+{
+    MMBaseModem *peer = mm_mtk_soc_radio_peek_peer (modem);
+    MMModem3gppPacketServiceState state;
+    MMModemState modem_state;
+
+    if (peer) {
+        g_object_get (peer, MM_IFACE_MODEM_3GPP_PACKET_SERVICE_STATE, &state,
+                      MM_IFACE_MODEM_STATE, &modem_state, NULL);
+        if (modem_state >= MM_MODEM_STATE_ENABLED && state != MM_MODEM_3GPP_PACKET_SERVICE_STATE_DETACHED) {
+            request_packet (peer, MM_MODEM_3GPP_PACKET_SERVICE_STATE_DETACHED,
+                            (GAsyncReadyCallback) standby_detached, task);
+            return;
+        }
+    }
+    request_packet (modem, MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED,
+                    (GAsyncReadyCallback) packet_done, task);
+}
+
+gboolean
+mm_mtk_soc_packet_available (MMBaseModem *modem)
+{
+    return mm_mtk_soc_slots_exclusive (modem, TRUE) || mm_mtk_soc_slots_dual (modem, TRUE);
+}
+
+static void
+packet_state (MMIfaceModem3gpp *self, MMModem3gppPacketServiceState state,
+              GAsyncReadyCallback callback, gpointer data)
+{
+    MMBaseModem *modem = MM_BASE_MODEM (self);
+    GTask *task = g_task_new (self, mm_base_modem_peek_cancellable (modem), callback, data);
+
+    if (state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED && !mm_mtk_soc_packet_available (modem)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "No MediaTek SoC modem packet interface for this subscription");
+        g_object_unref (task);
+        return;
+    }
+    if (!mm_mtk_soc_begin_mutation (modem, task, TRUE))
+        return;
+    if (state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED)
+        mm_mtk_soc_select_packet (modem, task);
+    else
+        request_packet (modem, state, (GAsyncReadyCallback) packet_done, task);
 }
 
 static gboolean
@@ -676,14 +756,14 @@ messaging_iface_init (MMIfaceModemMessagingInterface *iface)
     iface->setup_sms_format_finish = setup_sms_format_finish;
 }
 
-/* The private IMS port is deliberately absent from the general data
- * port list. Each primary has its own Linux netdev and transmit queue. */
+/* Each subscription may request the single shared data port. Only a
+ * solitary SIM can additionally use the private IMS port. */
 static MMBearerList *
 create_bearer_list (MMIfaceModem *self)
 {
-    if (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), FALSE))
-        return mm_bearer_list_new (0, 0);
-    return mm_bearer_list_new (2, 0);
+    if (mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), FALSE))
+        return mm_bearer_list_new (2, 0);
+    return mm_bearer_list_new (mm_mtk_soc_slots_dual (MM_BASE_MODEM (self), FALSE) ? 1 : 0, 0);
 }
 
 static void

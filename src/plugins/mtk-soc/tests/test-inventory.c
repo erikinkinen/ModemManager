@@ -266,11 +266,25 @@ test_wrong_owner (void)
     g_assert_false (mm_mtk_gen93_inventory_match (self, owners, 2, NULL, NULL));
 }
 
+static void
+test_standby (void)
+{
+    g_assert_true (mm_mtk_gen93_inventory_idle ("+CGACT: 0,0"));
+    g_assert_true (mm_mtk_gen93_inventory_idle ("+CGACT: 1, 0" SEP "+CGACT: 10,0"));
+    g_assert_false (mm_mtk_gen93_inventory_idle (NULL));
+    g_assert_false (mm_mtk_gen93_inventory_idle (""));
+    g_assert_false (mm_mtk_gen93_inventory_idle ("+CGACT: 0,0" SEP "+CGACT: 1,1"));
+    g_assert_false (mm_mtk_gen93_inventory_idle ("+CGACT: 1,0" CRLF "+CGACT: 1,0"));
+    g_assert_false (mm_mtk_gen93_inventory_idle ("+CGACT: 0,0" CRLF "+CGACT: 1,"));
+    g_assert_false (mm_mtk_gen93_inventory_idle (DATA));
+}
+
 void register_inventory_tests (void);
 
 void
 register_inventory_tests (void)
 {
+    g_test_add_func ("/mtk-soc/inventory/standby", test_standby);
     g_test_add_func ("/mtk-soc/inventory/pair", test_pair);
     g_test_add_func ("/mtk-soc/inventory/lifecycle", test_lifecycle);
     g_test_add_func ("/mtk-soc/inventory/layouts", test_layouts);

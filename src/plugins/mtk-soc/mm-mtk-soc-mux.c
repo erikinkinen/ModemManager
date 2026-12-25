@@ -190,9 +190,14 @@ select_bank (MMMtkSocMux *self)
             self->ports[MM_MTK_SOC_MUX_OTHER_VOICE_AT].dlci = self->layout->voice[2 - self->bank];
     }
 
-    /* The network agent is shared by the two radios. Without a verified
-     * per-subscription data switch, only one populated SIM may use it. */
-    if (self->network && first != second) {
+    /* The interface agent has no slot tag. With two ready cards, keep
+     * both packet channels for independent checks of its mapping. */
+    if (self->network && other && self->card[0] == MM_MTK_SOC_MUX_READY &&
+        self->card[1] == MM_MTK_SOC_MUX_READY) {
+        self->ports[MM_MTK_SOC_MUX_SELECTED_PACKET_AT].dlci = self->layout->packet[self->bank - 1];
+        self->ports[MM_MTK_SOC_MUX_OTHER_PACKET_AT].dlci = self->layout->packet[2 - self->bank];
+    }
+    if (self->network && (first != second || self->ports[MM_MTK_SOC_MUX_SELECTED_PACKET_AT].dlci)) {
         self->ports[MM_MTK_SOC_MUX_NET_AT].dlci = self->layout->net_at;
         self->ports[MM_MTK_SOC_MUX_NET_URC].dlci = self->layout->net_urc;
     }

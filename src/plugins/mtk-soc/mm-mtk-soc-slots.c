@@ -36,6 +36,7 @@ typedef struct {
     GByteArray       *buffer;
     gboolean          other;
     MMPortSerialAt   *voice;
+    MMPortSerialAt   *packet;
     MMPortSerialAt   *net;
     int               net_fd;
     guint             net_source;
@@ -59,6 +60,9 @@ release (Slots *s)
     if (s->net && mm_port_serial_is_open (MM_PORT_SERIAL (s->net)))
         mm_port_serial_close (MM_PORT_SERIAL (s->net));
     g_clear_object (&s->net);
+    if (s->packet && mm_port_serial_is_open (MM_PORT_SERIAL (s->packet)))
+        mm_port_serial_close (MM_PORT_SERIAL (s->packet));
+    g_clear_object (&s->packet);
     if (s->voice && mm_port_serial_is_open (MM_PORT_SERIAL (s->voice)))
         mm_port_serial_close (MM_PORT_SERIAL (s->voice));
     g_clear_object (&s->voice);
@@ -121,6 +125,9 @@ indications (int fd, GIOCondition condition, gpointer data)
     Slots *s = data;
     gboolean network = fd == s->net_fd;
     GByteArray *buffer = network ? s->net_buffer : s->buffer;
+    /* Shared agent indications must never look like calls or messages
+     * on whichever SIM happened to supply the first command port. */
+    MMPortSerialAt *port = network && s->packet ? s->net : s->at;
     guint8 buf[2048];
     ssize_t n;
 
@@ -135,7 +142,7 @@ indications (int fd, GIOCondition condition, gpointer data)
         return G_SOURCE_REMOVE;
     }
     g_byte_array_append (buffer, buf, n);
-    MM_PORT_SERIAL_GET_CLASS (s->at)->parse_unsolicited (MM_PORT_SERIAL (s->at), buffer);
+    MM_PORT_SERIAL_GET_CLASS (port)->parse_unsolicited (MM_PORT_SERIAL (port), buffer);
     if (buffer->len > 8192)
         g_byte_array_remove_range (buffer, 0, buffer->len - 4096);
     return G_SOURCE_CONTINUE;
@@ -189,7 +196,15 @@ mm_mtk_soc_slots_create_primary (MMBaseModem *self, GError **error)
             return NULL;
         }
     }
-    if (!other && present (s->cards[bank - 1]) && s->cards[2 - bank] == MM_MTK_SOC_MUX_ABSENT) {
+    if (s->cards[0] == MM_MTK_SOC_MUX_READY && s->cards[1] == MM_MTK_SOC_MUX_READY) {
+        s->packet = mm_mtk_soc_mux_open_port (mux, other ? MM_MTK_SOC_MUX_OTHER_PACKET_AT :
+                                            MM_MTK_SOC_MUX_SELECTED_PACKET_AT, error);
+        if (!s->packet) {
+            slots_free (s);
+            return NULL;
+        }
+    }
+    if (!other && present (s->cards[bank - 1]) && (s->cards[2 - bank] == MM_MTK_SOC_MUX_ABSENT || s->packet)) {
         s->net = mm_mtk_soc_mux_open_port (mux, MM_MTK_SOC_MUX_NET_AT, error);
         s->net_fd = mm_mtk_soc_mux_take_fd (mux, MM_MTK_SOC_MUX_NET_URC);
         if (!s->net || s->net_fd < 0) {
@@ -224,9 +239,8 @@ current (MMIfaceModem *self, Slots *s)
     return present (s->cards[s->bank - 1]) || empty_tray (s->mux, s->bank, s->other);
 }
 
-/* The current kernel publishes a single set of CCMNI interfaces.
- * There is no per-SIM identity in an LHIF mapping. Only let the
- * selected port claim it when the peer slot is positively empty. */
+/* IMS, USIM authentication and initial EPS configuration still require
+ * an unambiguous single subscription. */
 gboolean
 mm_mtk_soc_slots_exclusive (MMBaseModem *modem, gboolean check_sim)
 {
@@ -259,12 +273,39 @@ mm_mtk_soc_slots_voice (MMBaseModem *self)
 MMPortSerialAt *
 mm_mtk_soc_slots_network (MMBaseModem *self)
 {
-    Slots *s = g_object_get_data (G_OBJECT (self), SLOTS_KEY);
+    MMBaseModem *main = mm_mtk_soc_radio_peek_main (self);
+    Slots *s = main ? g_object_get_data (G_OBJECT (main), SLOTS_KEY) : NULL;
 
-    if (!s || !s->net || !s->net_source || !current (MM_IFACE_MODEM (self), s) ||
+    if (!s || !s->net || !s->net_source || !current (MM_IFACE_MODEM (main), s) ||
         !mm_port_serial_is_open (MM_PORT_SERIAL (s->net)))
         return NULL;
     return s->net;
+}
+
+MMPortSerialAt *
+mm_mtk_soc_slots_packet (MMBaseModem *self)
+{
+    Slots *s = g_object_get_data (G_OBJECT (self), SLOTS_KEY);
+
+    if (!s || !s->packet || !mm_port_serial_is_open (MM_PORT_SERIAL (s->packet)) ||
+        !mm_mtk_soc_slots_require_primary (MM_IFACE_MODEM (self), NULL))
+        return NULL;
+    return s->packet;
+}
+
+gboolean
+mm_mtk_soc_slots_dual (MMBaseModem *self, gboolean check_sim)
+{
+    MMBaseModem *peer = mm_mtk_soc_radio_peek_peer (self);
+    gboolean other;
+    MMMtkSocMux *mux = mm_mtk_soc_radio_mux (self, &other);
+
+    if (!mux || !peer || mm_mtk_soc_mux_card (mux, 1) != MM_MTK_SOC_MUX_READY ||
+        mm_mtk_soc_mux_card (mux, 2) != MM_MTK_SOC_MUX_READY)
+        return FALSE;
+    /* The core asks for bearer capacity before publishing the SIMs. */
+    return !check_sim || (mm_mtk_soc_slots_packet (self) && mm_mtk_soc_slots_packet (peer) &&
+                          mm_mtk_soc_slots_network (self));
 }
 
 static gboolean

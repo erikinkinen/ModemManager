@@ -60,6 +60,7 @@ typedef struct _MMMtkGen93Inventory MMMtkGen93Inventory;
  * A missing CGACT row is distinct from an explicitly inactive CID. */
 MMMtkGen93Inventory       *mm_mtk_gen93_inventory_parse (const gchar *contexts,
                                                     const gchar *states);
+gboolean                 mm_mtk_gen93_inventory_idle  (const gchar *states);
 void                     mm_mtk_gen93_inventory_free  (MMMtkGen93Inventory *self);
 MMMtkGen93ContextState     mm_mtk_gen93_inventory_state (const MMMtkGen93Inventory *self,
                                                     guint cid);

@@ -228,6 +228,19 @@ mm_mtk_gen93_inventory_parse (const gchar *contexts, const gchar *states)
     return g_steal_pointer (&self);
 }
 
+/* The standby subscription must explicitly report inactive contexts.
+ * A missing CGACT response cannot establish that the bank is idle. */
+gboolean
+mm_mtk_gen93_inventory_idle (const gchar *states)
+{
+    g_autoptr(MMMtkGen93Inventory) self = NULL;
+
+    if (!states || !*states)
+        return FALSE;
+    self = mm_mtk_gen93_inventory_parse ("", states);
+    return mm_mtk_gen93_inventory_match (self, NULL, 0, NULL, NULL);
+}
+
 void
 mm_mtk_gen93_inventory_free (MMMtkGen93Inventory *self)
 {
