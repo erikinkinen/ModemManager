@@ -612,6 +612,23 @@ mm_base_modem_at_command_full (MMBaseModem         *self,
 }
 
 void
+mm_base_modem_at_command_guarded_on_port (MMBaseModem              *self,
+                                          MMIfacePortAt            *port,
+                                          const gchar              *command,
+                                          guint                     timeout,
+                                          MMPortSerialCommandCheck  check,
+                                          gpointer                  check_data,
+                                          GAsyncReadyCallback       callback,
+                                          gpointer                  user_data)
+{
+    g_return_if_fail (check != NULL);
+    g_return_if_fail (MM_IS_PORT_SERIAL_AT (port));
+
+    at_command (self, port, command, timeout, FALSE, FALSE, NULL,
+                check, check_data, callback, user_data);
+}
+
+void
 mm_base_modem_at_command_guarded (MMBaseModem              *self,
                                   const gchar              *command,
                                   guint                     timeout,

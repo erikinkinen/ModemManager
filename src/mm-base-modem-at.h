@@ -192,6 +192,15 @@ const gchar *mm_base_modem_at_command_finish (MMBaseModem          *self,
 
 /* Uncached serial commands with a precondition at dispatch time.
  * The caller keeps check_data alive until the completion callback. */
+void mm_base_modem_at_command_guarded_on_port (MMBaseModem              *self,
+                                               MMIfacePortAt            *port,
+                                               const gchar              *command,
+                                               guint                     timeout,
+                                               MMPortSerialCommandCheck  check,
+                                               gpointer                  check_data,
+                                               GAsyncReadyCallback       callback,
+                                               gpointer                  user_data);
+
 void mm_base_modem_at_command_guarded (MMBaseModem              *self,
                                        const gchar              *command,
                                        guint                     timeout,
