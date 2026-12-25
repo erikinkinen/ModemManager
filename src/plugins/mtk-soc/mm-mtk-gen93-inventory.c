@@ -25,6 +25,8 @@
 typedef struct {
     MMMtkGen93Primary primary;
     gchar          *row;
+    gchar          *data_suffix;
+    gboolean        ipv6_dns;
 } Record;
 
 struct _MMMtkGen93Inventory {
@@ -135,6 +137,31 @@ endpoints_valid (GMatchInfo *info, gboolean ims)
     return !ims || have_proxy;
 }
 
+/* A dual-stack data context can report its IPv6 DNS servers on a
+ * separate line. A second primary or a P-CSCF must never be treated
+ * as an additional DNS response. */
+static gboolean
+ipv6_dns_row (GMatchInfo *info)
+{
+    guint i;
+
+    if (g_match_info_get_match_count (info) == 7)
+        return FALSE;
+    for (i = 4; i <= 7; i++) {
+        g_autofree gchar *field = g_match_info_fetch (info, i);
+        struct in6_addr addr;
+
+        if (i > 4 && (!field || !*field))
+            continue;
+        if (i > 5 || !mm_mtk_gen93_parse_ipv6 (field, &addr) ||
+            IN6_IS_ADDR_UNSPECIFIED (&addr) || IN6_IS_ADDR_LOOPBACK (&addr) ||
+            IN6_IS_ADDR_LINKLOCAL (&addr) || IN6_IS_ADDR_MULTICAST (&addr) ||
+            IN6_IS_ADDR_V4MAPPED (&addr))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 /* The regexps bound each number before conversion. */
 static guint
 number (GMatchInfo *info, guint index)
@@ -153,19 +180,44 @@ read_context (MMMtkGen93Inventory *self, const gchar *line, GMatchInfo *info)
     gboolean ims = mm_mtk_soc_apn_matches ("ims", apn);
     MMMtkGen93ContextRole role = ims ? MM_MTK_GEN93_ROLE_IMS : MM_MTK_GEN93_ROLE_DATA;
     Record *record = &self->records[cid];
+    gboolean ipv6_dns = FALSE;
+    gint end;
 
-    if (!(self->active & (1u << cid)) || record->row ||
-        (self->ebis & (1u << ebi)) || (self->roles & (1u << role)) ||
-        (ims && !cid) || (!ims && !g_ascii_strncasecmp (apn, "ims.mnc", 7)) ||
-        !endpoints_valid (info, ims))
+    if (!(self->active & (1u << cid)) || (ims && !cid) ||
+        (!ims && !g_ascii_strncasecmp (apn, "ims.mnc", 7)))
         return FALSE;
-    record->primary.cid = cid;
-    record->primary.ebi = ebi;
-    g_strlcpy (record->primary.apn, apn, sizeof (record->primary.apn));
-    record->row = g_strdup (line);
-    self->roles |= 1u << role;
-    self->ebis |= 1u << ebi;
-    self->count++;
+    if (!endpoints_valid (info, ims)) {
+        if (ims || !ipv6_dns_row (info))
+            return FALSE;
+        ipv6_dns = TRUE;
+    }
+
+    /* Accept either order, once per family. Fields after the two DNS
+     * servers must agree. Keep the IPv4 row for the CCMNI consumer. */
+    if (!g_match_info_fetch_pos (info, 5, NULL, &end))
+        return FALSE;
+    if (record->row || record->ipv6_dns) {
+        if (ims || record->primary.ebi != ebi ||
+            g_ascii_strcasecmp (record->primary.apn, apn) ||
+            g_strcmp0 (record->data_suffix, line + end) ||
+            (ipv6_dns ? record->ipv6_dns : !!record->row))
+            return FALSE;
+    } else {
+        if ((self->ebis & (1u << ebi)) || (self->roles & (1u << role)))
+            return FALSE;
+        record->primary.cid = cid;
+        record->primary.ebi = ebi;
+        g_strlcpy (record->primary.apn, apn, sizeof (record->primary.apn));
+        if (!ims)
+            record->data_suffix = g_strdup (line + end);
+        self->roles |= 1u << role;
+        self->ebis |= 1u << ebi;
+        self->count++;
+    }
+    if (ipv6_dns)
+        record->ipv6_dns = TRUE;
+    else
+        record->row = g_strdup (line);
     return TRUE;
 }
 
@@ -228,6 +280,22 @@ mm_mtk_gen93_inventory_parse (const gchar *contexts, const gchar *states)
     return g_steal_pointer (&self);
 }
 
+/* A CID-scoped CGCONTRDP query has no accompanying CGACT list. The
+ * activation event supplies the only permitted CID for this reply. */
+gchar *
+mm_mtk_gen93_data_context (const gchar *contexts, guint cid)
+{
+    g_autoptr(MMMtkGen93Inventory) self = NULL;
+
+    if (cid > MM_MT6293_MAX_CID)
+        return NULL;
+    self = g_new0 (MMMtkGen93Inventory, 1);
+    self->active = 1u << cid;
+    if (!read_rows (self, contexts, TRUE) || self->roles != (1u << MM_MTK_GEN93_ROLE_DATA))
+        return NULL;
+    return g_steal_pointer (&self->records[cid].row);
+}
+
 /* The standby subscription must explicitly report inactive contexts.
  * A missing CGACT response cannot establish that the bank is idle. */
 gboolean
@@ -248,8 +316,10 @@ mm_mtk_gen93_inventory_free (MMMtkGen93Inventory *self)
 
     if (!self)
         return;
-    for (cid = 0; cid <= MM_MT6293_MAX_CID; cid++)
+    for (cid = 0; cid <= MM_MT6293_MAX_CID; cid++) {
         g_free (self->records[cid].row);
+        g_free (self->records[cid].data_suffix);
+    }
     g_free (self);
 }
 

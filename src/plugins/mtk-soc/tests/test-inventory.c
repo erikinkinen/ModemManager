@@ -24,7 +24,12 @@
 #define SEP       CRLF CRLF
 #define ACTIVE    "+CGACT: 0,1" SEP "+CGACT: 2,1"
 #define DNS       "\"\",\"\",\"192.0.2.1\",\"192.0.2.2\""
-#define DATA      "+CGCONTRDP: 0,5,\"Web.invalid.mnc001.mcc001.gprs\"," DNS ",\"\",\"\""
+#define DNS6      "\"32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.1\",\"32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.2\""
+#define PRIMARY   "+CGCONTRDP: 0,5,\"Web.invalid.mnc001.mcc001.gprs\","
+#define DATA      PRIMARY DNS ",\"\",\"\""
+#define DATA4     DATA ",0,,0,,"
+#define FIELDS6   "\"\",\"\"," DNS6 ",\"\",\"\",0,,0,,"
+#define DATA6     PRIMARY FIELDS6
 #define IMS       "+CGCONTRDP: 2,6,\"IMS.mnc001.mcc001.gprs\",\"\",\"\",\"2001:db8::1\",\"\",\"2001:db8::2\",\"2001:db8::3\",0,,0,,"
 
 static const MMMtkGen93ContextOwner data = {
@@ -70,6 +75,84 @@ test_pair (void)
     self = mm_mtk_gen93_inventory_parse (IMS CRLF DATA, "+CGACT: 2, 1" CRLF "+CGACT: 0,1");
     g_assert_true (mm_mtk_gen93_inventory_match (self, owners, 2, PATH_DATA, &row));
     g_assert_cmpstr (row, ==, DATA);
+}
+
+static void
+test_paired_dns (void)
+{
+    static const gchar *pairs[] = { DATA4 SEP DATA6, DATA6 SEP DATA4 };
+    MMMtkGen93ContextOwner owners[] = { data, ims };
+    g_autofree gchar *single = mm_mtk_gen93_data_context (DATA, 0);
+    guint i;
+
+    g_assert_cmpstr (single, ==, DATA);
+    for (i = 0; i < G_N_ELEMENTS (pairs); i++) {
+        g_autofree gchar *selected = mm_mtk_gen93_data_context (pairs[i], 0);
+        g_autofree gchar *both = g_strconcat (pairs[i], SEP, IMS, NULL);
+        g_autoptr(MMMtkGen93Inventory) self = NULL;
+        const gchar *row = NULL;
+
+        /* Two address families describe a single active data primary. */
+        g_assert_cmpstr (selected, ==, DATA4);
+        self = mm_mtk_gen93_inventory_parse (pairs[i], "+CGACT: 0,1");
+        g_assert_true (mm_mtk_gen93_inventory_match (self, &data, 1, PATH_DATA, &row));
+        g_assert_cmpstr (row, ==, DATA4);
+        g_assert_cmpstr (mm_mtk_gen93_inventory_candidate (self, &data), ==, "");
+        g_clear_pointer (&self, mm_mtk_gen93_inventory_free);
+
+        /* A CID-specific query cannot include the other primary. */
+        g_assert_null (mm_mtk_gen93_data_context (both, 0));
+        self = mm_mtk_gen93_inventory_parse (both, ACTIVE);
+        g_assert_true (mm_mtk_gen93_inventory_match (self, owners, 2, PATH_DATA, &row));
+        g_assert_cmpstr (row, ==, DATA4);
+        g_assert_cmpstr (mm_mtk_gen93_inventory_candidate (self, &ims), ==, DATA4);
+        g_assert_true (mm_mtk_gen93_inventory_match (self, owners, 2, PATH_IMS, &row));
+        g_assert_cmpstr (row, ==, IMS);
+        g_assert_cmpstr (mm_mtk_gen93_inventory_candidate (self, &data), ==, IMS);
+    }
+}
+
+static void
+test_invalid_paired_dns (void)
+{
+    static const gchar *invalid[] = {
+        DATA6,
+        DATA4 SEP DATA4,
+        DATA6 SEP DATA6,
+        DATA4 SEP DATA6 SEP DATA6,
+        DATA6 SEP DATA4 SEP DATA4,
+        DATA4 SEP PRIMARY "\"\",\"\",\"2001:db8::1\",\"192.0.2.2\",\"\",\"\",0,,0,,",
+        DATA4 SEP PRIMARY "\"\",\"\",\"192.0.2.1\",\"2001:db8::2\",\"\",\"\",0,,0,,",
+        DATA4 SEP PRIMARY "\"\",\"\",\"::\",\"\",\"\",\"\",0,,0,,",
+        DATA4 SEP PRIMARY "\"\",\"\",\"::ffff:192.0.2.1\",\"\",\"\",\"\",0,,0,,",
+        DATA4 SEP "+CGCONTRDP: 0,7,\"Web.invalid.mnc001.mcc001.gprs\"," FIELDS6,
+        DATA4 SEP "+CGCONTRDP: 0,5,\"other.invalid\"," FIELDS6,
+        DATA4 SEP PRIMARY "\"\",\"\"," DNS6 ",\"\",\"\",1,,0,,",
+        DATA4 SEP PRIMARY "\"\",\"\"," DNS6 ",\"\",\"\",0,,1,,",
+        DATA4 SEP PRIMARY "\"\",\"\"," DNS6 ",\"2001:db8::3\",\"\",0,,0,,",
+        DATA4 SEP PRIMARY "\"2001:db8::1\",\"\"," DNS6 ",\"\",\"\",0,,0,,",
+        DATA4 SEP PRIMARY "\"\",\"2001:db8::1\"," DNS6 ",\"\",\"\",0,,0,,",
+        DATA4 SEP PRIMARY "\"\",\"\",\"32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.256\","
+                          "\"32.1.13.184.0.0.0.0.0.0.0.0.0.0.0.2\",\"\",\"\",0,,0,,",
+        DATA4 SEP DATA6 "junk",
+    };
+    static const gchar unrelated[] = DATA4 SEP DATA6 SEP "+CGCONTRDP: 1,7,\"other.invalid\"," DNS;
+    static const gchar wrong_cid[] = DATA4 SEP "+CGCONTRDP: 1,5,\"Web.invalid.mnc001.mcc001.gprs\"," FIELDS6;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (invalid); i++) {
+        g_assert_null (mm_mtk_gen93_data_context (invalid[i], 0));
+        g_assert_null (mm_mtk_gen93_inventory_parse (invalid[i], "+CGACT: 0,1"));
+    }
+    g_assert_null (mm_mtk_gen93_data_context (DATA4 SEP DATA6, 1));
+    g_assert_null (mm_mtk_gen93_data_context (IMS, 2));
+    g_assert_null (mm_mtk_gen93_data_context (unrelated, 0));
+    g_assert_null (mm_mtk_gen93_data_context (wrong_cid, 0));
+    g_assert_null (mm_mtk_gen93_inventory_parse (unrelated, "+CGACT: 0,1" SEP "+CGACT: 1,1"));
+    g_assert_null (mm_mtk_gen93_inventory_parse (wrong_cid, "+CGACT: 0,1" SEP "+CGACT: 1,1"));
+    g_assert_null (mm_mtk_gen93_inventory_parse (DATA4 SEP DATA6, "+CGACT: 0,0"));
+    g_assert_null (mm_mtk_gen93_inventory_parse (DATA4 SEP DATA6 SEP IMS, "+CGACT: 2,1"));
+    g_assert_null (mm_mtk_gen93_inventory_parse (DATA4 SEP DATA6 SEP IMS SEP IMS, ACTIVE));
 }
 
 static void
@@ -286,6 +369,8 @@ register_inventory_tests (void)
 {
     g_test_add_func ("/mtk-soc/inventory/standby", test_standby);
     g_test_add_func ("/mtk-soc/inventory/pair", test_pair);
+    g_test_add_func ("/mtk-soc/inventory/paired-dns", test_paired_dns);
+    g_test_add_func ("/mtk-soc/inventory/invalid-paired-dns", test_invalid_paired_dns);
     g_test_add_func ("/mtk-soc/inventory/lifecycle", test_lifecycle);
     g_test_add_func ("/mtk-soc/inventory/layouts", test_layouts);
     g_test_add_func ("/mtk-soc/inventory/invalid-snapshots", test_invalid_snapshots);

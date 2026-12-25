@@ -56,6 +56,9 @@ typedef struct {
 
 typedef struct _MMMtkGen93Inventory MMMtkGen93Inventory;
 
+/* Select the IPv4 data row from a CID-scoped CGCONTRDP response. */
+gchar *mm_mtk_gen93_data_context (const gchar *contexts, guint cid);
+
 /* Both inputs must be complete, successful, unfiltered AT responses.
  * A missing CGACT row is distinct from an explicitly inactive CID. */
 MMMtkGen93Inventory       *mm_mtk_gen93_inventory_parse (const gchar *contexts,

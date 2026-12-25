@@ -361,10 +361,17 @@ ip_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     Activation *act = g_task_get_task_data (task);
     GError *error = NULL;
     g_autoptr(MMMtkGen93Inventory) inventory = NULL;
+    g_autofree gchar *row = NULL;
     const gchar *str = mm_mtk_gen93_has_peer (task) ?
         mm_mtk_gen93_query_finish (modem, task, res, &inventory, &error) :
         mm_base_modem_at_command_finish (modem, res, &error);
 
+    /* A peer query already selected one validated row. Preserve single
+     * line replies from networks which do not use EPS bearer IDs. */
+    if (!error && !inventory && str && strpbrk (str, "\r\n")) {
+        row = mm_mtk_gen93_data_context (str, act->aid);
+        str = row;
+    }
     if (!error && !parse_dns (act, str, &act->dns1, &act->dns2))
         g_set_error_literal (&error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Invalid MT6293 context or DNS");
     if (!error && !mapping_matches (act))
