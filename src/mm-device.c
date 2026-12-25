@@ -90,6 +90,7 @@ struct _MMDevicePrivate {
     /* The Modem object for this device */
     MMBaseModem *modem;
     gulong       modem_valid_id;
+    gulong       sibling_valid_id;
 
     /* Whether the device was hot-plugged. */
     gboolean hotplugged;
@@ -331,17 +332,17 @@ mm_device_ignore_port  (MMDevice       *self,
 /*****************************************************************************/
 
 static void
-unexport_modem (MMDevice *self)
+unexport_modem (MMDevice *self, MMBaseModem *modem)
 {
     gchar *path;
 
-    g_assert (MM_IS_BASE_MODEM (self->priv->modem));
+    g_assert (MM_IS_BASE_MODEM (modem));
     g_assert (G_IS_DBUS_OBJECT_MANAGER (self->priv->object_manager));
 
-    path = g_strdup (g_dbus_object_get_object_path (G_DBUS_OBJECT (self->priv->modem)));
+    path = g_strdup (g_dbus_object_get_object_path (G_DBUS_OBJECT (modem)));
     if (path != NULL) {
         g_dbus_object_manager_server_unexport (self->priv->object_manager, path);
-        g_object_set (self->priv->modem,
+        g_object_set (modem,
                       MM_BINDABLE_CONNECTION, NULL,
                       NULL);
         mm_obj_dbg (self, "unexported modem from path '%s'", path);
@@ -352,17 +353,17 @@ unexport_modem (MMDevice *self)
 /*****************************************************************************/
 
 static void
-export_modem (MMDevice *self)
+export_modem (MMDevice *self, MMBaseModem *modem)
 {
     g_autoptr(GDBusConnection) connection = NULL;
     g_autofree gchar *existing_path = NULL;
     g_autofree gchar *path = NULL;
 
-    g_assert (MM_IS_BASE_MODEM (self->priv->modem));
+    g_assert (MM_IS_BASE_MODEM (modem));
     g_assert (G_IS_DBUS_OBJECT_MANAGER (self->priv->object_manager));
 
     /* If modem not yet valid (not fully initialized), don't export it */
-    if (!mm_base_modem_get_valid (self->priv->modem)) {
+    if (!mm_base_modem_get_valid (modem)) {
         mm_obj_dbg (self, "modem not yet fully initialized");
         return;
     }
@@ -377,7 +378,7 @@ export_modem (MMDevice *self)
     }
 
     /* Don't export already exported modems */
-    g_object_get (self->priv->modem,
+    g_object_get (modem,
                   "g-object-path", &existing_path,
                   NULL);
     if (existing_path) {
@@ -387,14 +388,14 @@ export_modem (MMDevice *self)
 
     /* No outstanding port tasks, so if the modem is valid we can export it */
 
-    path = g_strdup_printf (MM_DBUS_MODEM_PREFIX "/%d", mm_base_modem_get_dbus_id (self->priv->modem));
-    g_object_set (self->priv->modem,
+    path = g_strdup_printf (MM_DBUS_MODEM_PREFIX "/%d", mm_base_modem_get_dbus_id (modem));
+    g_object_set (modem,
                   "g-object-path", path,
                   MM_BINDABLE_CONNECTION, connection,
                   NULL);
 
     g_dbus_object_manager_server_export (self->priv->object_manager,
-                                         G_DBUS_OBJECT_SKELETON (self->priv->modem));
+                                         G_DBUS_OBJECT_SKELETON (modem));
 
     mm_obj_dbg (self, " exported modem at path '%s'", path);
 }
@@ -445,14 +446,31 @@ mm_device_initialize_modem (MMDevice *self)
 /*****************************************************************************/
 
 static void
-clear_modem (MMDevice *self)
+unexport_modems (MMDevice *self)
 {
+    MMBaseModem *sibling = mm_base_modem_peek_sibling (self->priv->modem);
+
+    if (sibling) {
+        if (self->priv->sibling_valid_id) {
+            g_signal_handler_disconnect (sibling, self->priv->sibling_valid_id);
+            self->priv->sibling_valid_id = 0;
+        }
+        unexport_modem (self, sibling);
+        g_cancellable_cancel (mm_base_modem_peek_cancellable (sibling));
+    }
     if (self->priv->modem_valid_id) {
         g_signal_handler_disconnect (self->priv->modem, self->priv->modem_valid_id);
         self->priv->modem_valid_id = 0;
     }
+    unexport_modem (self, self->priv->modem);
+}
 
+static void
+clear_modem (MMDevice *self)
+{
     if (self->priv->modem) {
+        if (self->priv->modem_valid_id)
+            unexport_modems (self);
         /* Run dispose before unref-ing, in order to cleanup the SIM object,
          * if any (which also holds a reference to the modem object) */
         g_object_run_dispose (G_OBJECT (self->priv->modem));
@@ -503,7 +521,7 @@ mm_device_remove_modem (MMDevice            *self,
         return;
     }
 
-    unexport_modem (self);
+    unexport_modems (self);
     g_cancellable_cancel (mm_base_modem_peek_cancellable (self->priv->modem));
     mm_base_modem_teardown_ports (self->priv->modem,
                                   (GAsyncReadyCallback)teardown_ports_ready,
@@ -516,10 +534,7 @@ mm_device_remove_modem (MMDevice            *self,
 void
 mm_device_remove_modem_quick (MMDevice *self)
 {
-    if (self->priv->modem) {
-        unexport_modem (self);
-        clear_modem (self);
-    }
+    clear_modem (self);
 }
 
 /*****************************************************************************/
@@ -569,7 +584,13 @@ modem_valid (MMBaseModem *modem,
              MMDevice    *self)
 {
     if (!mm_base_modem_get_valid (modem)) {
-        /* Modem no longer valid */
+        /* Either endpoint losing its session invalidates both objects. */
+        if (modem != self->priv->modem) {
+            if (mm_base_modem_get_reprobe (modem))
+                mm_base_modem_set_reprobe (self->priv->modem, TRUE);
+            mm_base_modem_set_valid (self->priv->modem, FALSE);
+            return;
+        }
         mm_device_remove_modem (self,
                                 (GAsyncReadyCallback)modem_valid_remove_ready,
                                 g_object_ref (modem));
@@ -578,9 +599,20 @@ modem_valid (MMBaseModem *modem,
          * It may happen that the initialization sequence fails because the
          * modem gets disconnected, and in that case we don't really need
          * to export it */
-        if (self->priv->modem)
-            export_modem (self);
-        else
+        if (self->priv->modem) {
+            MMBaseModem *sibling = mm_base_modem_peek_sibling (modem);
+
+            export_modem (self, modem);
+            if (sibling && !self->priv->sibling_valid_id) {
+                self->priv->sibling_valid_id = g_signal_connect (sibling,
+                                                                "notify::" MM_BASE_MODEM_VALID,
+                                                                G_CALLBACK (modem_valid),
+                                                                self);
+                mm_base_modem_initialize (sibling, MM_OPERATION_LOCK_REQUIRED,
+                                          (GAsyncReadyCallback) initialize_ready,
+                                          g_object_ref (self));
+            }
+        } else
             mm_obj_dbg (self, "not exporting modem; no longer available");
     }
 }
@@ -1051,14 +1083,13 @@ dispose (GObject *object)
         g_source_remove (self->priv->reprobe_id);
         self->priv->reprobe_id = 0;
     }
+    clear_modem (self);
     g_clear_object (&(self->priv->object_manager));
     g_clear_object (&(self->priv->plugin));
     g_list_free_full (self->priv->port_probes, g_object_unref);
     self->priv->port_probes = NULL;
     g_list_free_full (self->priv->ignored_port_probes, g_object_unref);
     self->priv->ignored_port_probes = NULL;
-
-    clear_modem (self);
 
     G_OBJECT_CLASS (mm_device_parent_class)->dispose (object);
 }

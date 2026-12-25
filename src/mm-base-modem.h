@@ -144,6 +144,11 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMBaseModem, g_object_unref)
 
 guint     mm_base_modem_get_dbus_id  (MMBaseModem *self);
 
+/* During plugin construction only. One physical device, two independent
+ * AT endpoints. The first modem retains ownership of packet data. */
+void         mm_base_modem_set_sibling  (MMBaseModem *self, MMBaseModem *sibling);
+MMBaseModem *mm_base_modem_peek_sibling (MMBaseModem *self);
+
 gboolean  mm_base_modem_grab_port         (MMBaseModem         *self,
                                            MMKernelDevice      *kernel_device,
                                            MMPortGroup          pgroup,

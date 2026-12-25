@@ -109,6 +109,9 @@ struct _MMBaseModemPrivate {
     gboolean reprobe;
     gboolean torn_down;
 
+    MMBaseModem *sibling;
+    gboolean     control_only;
+
     guint max_timeouts;
 
     /* The authorization provider */
@@ -1505,6 +1508,55 @@ log_port (MMBaseModem *self,
                  desc);
 }
 
+void
+mm_base_modem_set_sibling (MMBaseModem *self, MMBaseModem *sibling)
+{
+    g_return_if_fail (MM_IS_BASE_MODEM (self) && MM_IS_BASE_MODEM (sibling));
+    g_return_if_fail (self != sibling && !self->priv->sibling && !sibling->priv->sibling);
+    g_return_if_fail (!self->priv->control_only && !sibling->priv->control_only);
+    g_return_if_fail (!self->priv->primary && !sibling->priv->primary);
+    g_return_if_fail (sibling->priv->ports && !g_hash_table_size (sibling->priv->ports));
+
+    sibling->priv->control_only = TRUE;
+    self->priv->sibling = g_object_ref (sibling);
+}
+
+MMBaseModem *
+mm_base_modem_peek_sibling (MMBaseModem *self)
+{
+    return self->priv->sibling;
+}
+
+static gboolean
+organize_sibling (MMBaseModem *self, MMPortSerialAt *primary, GError **error)
+{
+    MMBaseModem    *sibling = self->priv->sibling;
+    MMKernelDevice *device;
+    MMPortSerialAt *other;
+
+    if (!primary || mm_port_get_subsys (MM_PORT (primary)) != MM_PORT_SUBSYS_WWAN ||
+        !(device = mm_port_peek_kernel_device (MM_PORT (primary)))) {
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Sibling requires a WWAN AT port");
+        return FALSE;
+    }
+
+    /* Use the same probe result, but each modem's own logical port factory.
+     * Never fall back to opening the shared kernel node a second time. */
+    mm_base_modem_set_hotplugged (sibling, self->priv->hotplugged);
+    if (!mm_base_modem_grab_port (sibling, device, MM_PORT_GROUP_USED, MM_PORT_TYPE_AT,
+                                  MM_PORT_SERIAL_AT_FLAG_PRIMARY, error) ||
+        !mm_base_modem_organize_ports (sibling, error))
+        return FALSE;
+    other = mm_base_modem_peek_port_primary (sibling);
+    if (!other || other == primary || !mm_port_serial_is_open (MM_PORT_SERIAL (other)) ||
+        !mm_port_serial_is_open (MM_PORT_SERIAL (primary)) ||
+        !g_strcmp0 (mm_port_get_device (MM_PORT (other)), mm_port_get_device (MM_PORT (primary)))) {
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Expected distinct open AT endpoints");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 gboolean
 mm_base_modem_organize_ports (MMBaseModem *self,
                               GError **error)
@@ -1716,8 +1768,11 @@ mm_base_modem_organize_ports (MMBaseModem *self,
 #endif
 
     /* Data port defaults to primary AT port */
-    if (primary && !data_at_primary)
+    if (primary && !data_at_primary && !self->priv->control_only)
         data_at_primary = primary;
+
+    if (self->priv->sibling && !organize_sibling (self, primary, error))
+        return FALSE;
 
     /* Reset flags on all ports; clear data port first since it might also
      * be the primary or secondary port.
@@ -1798,7 +1853,7 @@ mm_base_modem_organize_ports (MMBaseModem *self,
 
     /* Fail if we haven't added any single data port; this is probably a plugin
      * misconfiguration */
-    if (!self->priv->data) {
+    if (!self->priv->data && !self->priv->control_only) {
         g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
                              "Failed to find a data port in the modem");
         return FALSE;
@@ -2443,6 +2498,10 @@ mm_base_modem_teardown_ports (MMBaseModem         *self,
     self->priv->torn_down = TRUE;
 
     ctx = teardown_context_new (G_OBJECT (self), callback, user_data);
+    if (self->priv->sibling) {
+        self->priv->sibling->priv->torn_down = TRUE;
+        teardown_ports_tables (self->priv->sibling, ctx);
+    }
     teardown_ports_tables (self, ctx);
     teardown_context_unref (ctx);
 }
@@ -2635,6 +2694,12 @@ static void
 dispose (GObject *object)
 {
     MMBaseModem *self = MM_BASE_MODEM (object);
+
+    if (self->priv->sibling) {
+        /* Break the sibling's SIM and bearer reference cycles first. */
+        g_object_run_dispose (G_OBJECT (self->priv->sibling));
+        g_clear_object (&self->priv->sibling);
+    }
 
     /* Cancel all ongoing auth requests */
     g_cancellable_cancel (self->priv->authp_cancellable);
