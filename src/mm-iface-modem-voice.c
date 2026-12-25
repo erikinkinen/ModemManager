@@ -28,6 +28,7 @@
 
 #define CALL_LIST_POLLING_CONTEXT_TAG "voice-call-list-polling-context-tag"
 #define IN_CALL_EVENT_CONTEXT_TAG     "voice-in-call-event-context-tag"
+#define VOICE_DISABLED_TAG            "voice-disabled"
 
 static GQuark call_list_polling_context_quark;
 static GQuark in_call_event_context_quark;
@@ -374,6 +375,9 @@ mm_iface_modem_voice_report_call (MMIfaceModemVoice *self,
         goto out;
     }
 
+    if (g_object_get_data (G_OBJECT (self), VOICE_DISABLED_TAG))
+        goto out;
+
     mm_obj_dbg (self, "creating new incoming call...");
     call = create_incoming_call (self, call_info->number);
 
@@ -547,6 +551,9 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
                                  mm_call_state_get_string (call_info->state));
                     continue;
             }
+
+            if (g_object_get_data (G_OBJECT (self), VOICE_DISABLED_TAG))
+                continue;
 
             mm_obj_dbg (self, "creating new incoming call...");
             call = create_incoming_call (self, call_info->number);
@@ -2851,6 +2858,16 @@ cleanup_unsolicited_events_ready (MMIfaceModemVoice *self,
 }
 
 static void
+end_pending_offer (MMBaseCall *call,
+                   gpointer    unused)
+{
+    MMCallState state = mm_base_call_get_state (call);
+
+    if (state == MM_CALL_STATE_RINGING_IN || state == MM_CALL_STATE_WAITING)
+        mm_base_call_change_state (call, MM_CALL_STATE_TERMINATED, MM_CALL_STATE_REASON_UNKNOWN);
+}
+
+static void
 interface_disabling_step (GTask *task)
 {
     MMIfaceModemVoice *self;
@@ -2860,9 +2877,19 @@ interface_disabling_step (GTask *task)
     ctx = g_task_get_task_data (task);
 
     switch (ctx->step) {
-    case DISABLING_STEP_FIRST:
+    case DISABLING_STEP_FIRST: {
+        g_autoptr(MMCallList) list = NULL;
+
+        /* Clients need a final state while the call is still exported.
+         * A queued indication or list reply may arrive while unsolicited
+         * events are being disabled. Don't reopen an expired offer. */
+        g_object_set_data (G_OBJECT (self), VOICE_DISABLED_TAG, GINT_TO_POINTER (TRUE));
+        g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+        if (list)
+            mm_call_list_foreach_modem (list, end_pending_offer, NULL);
         ctx->step++;
-        /* fall through */
+    }
+    /* fall through */
 
     case DISABLING_STEP_DISABLE_UNSOLICITED_EVENTS:
         /* Allow cleaning up unsolicited events */
@@ -3093,6 +3120,7 @@ mm_iface_modem_voice_enable (MMIfaceModemVoice *self,
         return;
     }
 
+    g_object_set_data (G_OBJECT (self), VOICE_DISABLED_TAG, NULL);
     interface_enabling_step (task);
 }
 

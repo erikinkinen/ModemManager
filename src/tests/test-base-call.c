@@ -909,6 +909,73 @@ voice_ready (GObject      *source,
 }
 
 static void
+ringing_state_changed (GDBusConnection *connection,
+                       const gchar     *sender,
+                       const gchar     *path,
+                       const gchar     *interface,
+                       const gchar     *signal,
+                       GVariant        *parameters,
+                       gpointer         user_data)
+{
+    gint  old_state, new_state;
+    guint reason;
+
+    g_variant_get (parameters, "(iiu)", &old_state, &new_state, &reason);
+    g_assert_cmpint (old_state, ==, MM_CALL_STATE_RINGING_IN);
+    g_assert_cmpint (new_state, ==, MM_CALL_STATE_TERMINATED);
+    (*(guint *) user_data)++;
+}
+
+static void
+test_disable_ringing (TestFixture *tf, gconstpointer unused)
+{
+    MMIfaceModemVoice        *voice = MM_IFACE_MODEM_VOICE (tf->modem);
+    MMCallList               *list = mm_fake_modem_get_call_list (tf->modem);
+    g_autoptr(GAsyncResult)   result = NULL;
+    g_autoptr(GError)         error = NULL;
+    MMBaseCall               *incoming;
+    guint                     changes = 0;
+    guint                     id;
+    MMCallInfo                ring = {
+        .direction = MM_CALL_DIRECTION_INCOMING,
+        .state = MM_CALL_STATE_RINGING_IN,
+    };
+    GList row = { .data = &ring };
+
+    mm_iface_modem_voice_report_call (voice, &ring);
+    incoming = mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN);
+    g_assert_nonnull (incoming);
+    id = g_dbus_connection_signal_subscribe (tf->connection, NULL, CALL_IFACE, "StateChanged",
+                                             mm_base_call_get_path (incoming), NULL,
+                                             G_DBUS_SIGNAL_FLAGS_NONE, ringing_state_changed, &changes, NULL);
+
+    mm_iface_modem_voice_disable (voice, voice_ready, &result);
+    WAIT_FOR (result != NULL);
+    g_assert_true (mm_iface_modem_voice_disable_finish (voice, result, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (mm_base_call_get_state (incoming), ==, MM_CALL_STATE_TERMINATED);
+    WAIT_FOR (changes == 1);
+
+    /* A late indication or a pending list reply must not restart ringing. */
+    ring.index = 1;
+    mm_iface_modem_voice_report_call (voice, &ring);
+    mm_iface_modem_voice_report_all_calls (voice, &row);
+    g_assert_cmpuint (mm_call_list_get_count (list), ==, 1);
+    g_assert_false (mm_call_list_has_ongoing_calls (list, FALSE));
+
+    g_clear_object (&result);
+    mm_iface_modem_voice_enable (voice, NULL, voice_ready, &result);
+    WAIT_FOR (result != NULL);
+    g_assert_true (mm_iface_modem_voice_enable_finish (voice, result, &error));
+    g_assert_no_error (error);
+    mm_iface_modem_voice_report_call (voice, &ring);
+    g_assert_cmpuint (mm_call_list_get_count (list), ==, 2);
+    g_assert_nonnull (mm_call_list_get_first_incoming_call (list, MM_CALL_STATE_RINGING_IN));
+    g_assert_cmpuint (changes, ==, 1);
+    g_dbus_connection_signal_unsubscribe (tf->connection, id);
+}
+
+static void
 test_call_end_handler (void)
 {
     const gchar                       *drivers[] = { "virtual", NULL };
@@ -1080,6 +1147,7 @@ int main (int argc, char **argv)
     mm_context_init (G_N_ELEMENTS (test_args), (gchar **) test_args);
 
     g_test_add_func ("/MM/Call/AT/end-handler", test_call_end_handler);
+    TCASE ("/MM/Call/disable-ringing", NULL, test_disable_ringing);
     TCASE ("/MM/Call/AT/dial-result", NULL, test_dial_result);
     TCASE ("/MM/Call/IMS/provider", NULL, test_ims_provider);
     TCASE ("/MM/Call/IMS/early-hangup", NULL, test_ims_early_hangup);
