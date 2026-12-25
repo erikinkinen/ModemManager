@@ -62,3 +62,10 @@ mm_mtk_gen93_build_erat (MMModemMode allowed, MMModemMode preferred)
     }
     return NULL;
 }
+
+gboolean
+mm_mtk_gen93_mode_needs_attach (MMModemMode allowed)
+{
+    /* ANY is also the initial value when the +ERAT query failed. */
+    return allowed == ALL_MODES || allowed == MM_MODEM_MODE_4G;
+}

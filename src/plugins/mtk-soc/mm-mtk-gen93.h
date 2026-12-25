@@ -47,5 +47,6 @@ extern const MMMtkGen93Mode mm_mtk_gen93_modes[];
 MMModemMode mm_mtk_gen93_parse_erat (const gchar *response);
 gchar      *mm_mtk_gen93_build_erat (MMModemMode allowed,
                                        MMModemMode preferred);
+gboolean    mm_mtk_gen93_mode_needs_attach (MMModemMode allowed);
 
 #endif

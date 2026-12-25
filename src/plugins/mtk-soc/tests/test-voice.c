@@ -342,6 +342,8 @@ test_modes (void)
         command = mm_mtk_gen93_build_erat (cases[i].allowed, MM_MODEM_MODE_NONE);
         g_assert_cmpstr (command, ==, cases[i].command);
         g_assert_cmpuint (mm_mtk_gen93_parse_erat (cases[i].response), ==, cases[i].allowed);
+        g_assert_cmpint (mm_mtk_gen93_mode_needs_attach (cases[i].allowed), ==,
+                         !!(cases[i].allowed & MM_MODEM_MODE_4G));
     }
     g_assert_null (mm_mtk_gen93_modes[i].erat);
     automatic = mm_mtk_gen93_build_erat (MM_MODEM_MODE_ANY, MM_MODEM_MODE_NONE);
@@ -367,6 +369,9 @@ test_invalid_modes (void)
     g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_2G | MM_MODEM_MODE_4G, MM_MODEM_MODE_NONE));
     g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_4G, MM_MODEM_MODE_4G));
     g_assert_null (mm_mtk_gen93_build_erat (MM_MODEM_MODE_ANY, MM_MODEM_MODE_3G));
+    g_assert_false (mm_mtk_gen93_mode_needs_attach (MM_MODEM_MODE_NONE));
+    g_assert_false (mm_mtk_gen93_mode_needs_attach (MM_MODEM_MODE_ANY));
+    g_assert_false (mm_mtk_gen93_mode_needs_attach (MM_MODEM_MODE_2G | MM_MODEM_MODE_4G));
 }
 
 static void

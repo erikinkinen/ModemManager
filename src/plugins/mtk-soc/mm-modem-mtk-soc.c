@@ -150,12 +150,28 @@ static const MMBaseModemAtCommand packet_attach[] = {
 static void (*radio_power_up) (MMIfaceModem *, GAsyncReadyCallback, gpointer);
 static gboolean (*radio_power_up_finish) (MMIfaceModem *, GAsyncResult *, GError **);
 
+static gboolean
+current_mode_needs_attach (MMIfaceModem *self)
+{
+    MMModemMode allowed, preferred;
+
+    return mm_iface_modem_get_current_modes (self, &allowed, &preferred) &&
+           mm_mtk_gen93_mode_needs_attach (allowed);
+}
+
 static void
 attach_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     GError *error = NULL;
 
     mm_base_modem_at_sequence_finish (modem, res, NULL, &error);
+    /* A rejected automatic attach must not prevent circuit-switched
+     * service. Registration polling reports the actual packet state. */
+    if (error && !((MMModemMtkSoc *) modem)->initial_apn &&
+        error->domain == MM_MOBILE_EQUIPMENT_ERROR) {
+        mm_obj_warn (modem, "automatic packet attachment rejected (code %d)", error->code);
+        g_clear_error (&error);
+    }
     if (error)
         g_task_return_error (task, error);
     else
@@ -170,18 +186,21 @@ radio_ready (MMIfaceModem *self, GAsyncResult *res, GTask *task)
 
     if (!radio_power_up_finish (self, res, &error))
         g_task_return_error (task, error);
-    else if (!((MMModemMtkSoc *) self)->initial_apn)
-        g_task_return_boolean (task, TRUE);
-    else if (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE))
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
-                                 "Lost MediaTek SoC modem initial attach subscription");
-    else {
-        /* EFUN is shared. Data permission and attachment belong to the
-         * selected bank even when LTE already reports packet service. */
+    else if (!mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), TRUE)) {
+        if (((MMModemMtkSoc *) self)->initial_apn)
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                     "Lost MediaTek SoC modem initial attach subscription");
+        else
+            g_task_return_boolean (task, TRUE);
+    } else if (((MMModemMtkSoc *) self)->initial_apn || current_mode_needs_attach (self)) {
+        /* Request packet service immediately after EFUN readback. Waiting
+         * for registration can strand the modem on GSM. Leave initial APN
+         * selection to the modem unless the client supplied a profile. */
         mm_base_modem_at_sequence (MM_BASE_MODEM (self), packet_attach, NULL, NULL,
                                    (GAsyncReadyCallback) attach_ready, task);
         return;
-    }
+    } else
+        g_task_return_boolean (task, TRUE);
     g_object_unref (task);
 }
 
@@ -204,8 +223,7 @@ power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
                         g_task_new (self, mm_base_modem_peek_cancellable (MM_BASE_MODEM (self)), callback, data));
         return;
     }
-    /* LTE registration needs packet service. Request it only after EFUN
-     * succeeds and the client has selected an initial attach profile. */
+    /* The legacy transport cannot verify the other SIM slot. */
     mm_base_modem_at_sequence (MM_BASE_MODEM (self),
                                ((MMModemMtkSoc *) self)->initial_apn ? eps : radio,
                                NULL, NULL, callback, data);
@@ -302,21 +320,6 @@ load_current_modes_finish (MMIfaceModem *self, GAsyncResult *res,
     return TRUE;
 }
 
-static void
-set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferred,
-                   GAsyncReadyCallback callback, gpointer data)
-{
-    g_autofree gchar *command = mm_mtk_gen93_build_erat (allowed, preferred);
-
-    if (!command) {
-        g_task_report_new_error (self, callback, data, set_current_modes,
-                                 MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 "Unsupported MediaTek SoC modem mode combination");
-        return;
-    }
-    mm_base_modem_at_command (MM_BASE_MODEM (self), command, 30, FALSE, callback, data);
-}
-
 /* Simple.Connect and direct Bearer.Connect can enter independently.
  * Serialize the entire operation on the modem's main context, including
  * APN unlock, rollback and IMS cleanup. A rejected task has no lease. */
@@ -370,6 +373,64 @@ mm_mtk_soc_begin_mutation (MMBaseModem *modem, GTask *task, gboolean require_idl
     self->packet_mutation = TRUE;
     g_object_set_data_full (G_OBJECT (task), MM_MTK_SOC_MUTATION_MODEM, g_object_ref (self), release_mutation);
     return TRUE;
+}
+
+static gboolean
+can_attach_after_mode_change (MMBaseModem *modem)
+{
+    MMModemState state;
+
+    g_object_get (modem, MM_IFACE_MODEM_STATE, &state, NULL);
+    return state >= MM_MODEM_STATE_ENABLED && state <= MM_MODEM_STATE_REGISTERED &&
+           mm_mtk_soc_slots_exclusive (modem, TRUE);
+}
+
+static void
+modes_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    mm_base_modem_at_command_finish (modem, res, &error);
+    if (error)
+        g_task_return_error (task, error);
+    else if (g_object_get_data (G_OBJECT (task), MM_MTK_SOC_MUTATION_MODEM) &&
+             can_attach_after_mode_change (modem) && mm_mtk_gen93_peer_current (modem, task)) {
+        mm_base_modem_at_sequence (modem, packet_attach, NULL, NULL,
+                                   (GAsyncReadyCallback) attach_ready, task);
+        return;
+    } else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferred,
+                   GAsyncReadyCallback callback, gpointer data)
+{
+    MMBaseModem *modem = MM_BASE_MODEM (self);
+    g_autofree gchar *command = mm_mtk_gen93_build_erat (allowed, preferred);
+    GTask *task;
+
+    if (!command) {
+        g_task_report_new_error (self, callback, data, set_current_modes,
+                                 MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "Unsupported MediaTek SoC modem mode combination");
+        return;
+    }
+    task = g_task_new (self, mm_base_modem_peek_cancellable (modem), callback, data);
+    /* A disabled modem will attach at power-up. A live switch to LTE
+     * must serialize the mode change and attach with bearer operations. */
+    if (radio_power_up && (allowed == MM_MODEM_MODE_ANY || mm_mtk_gen93_mode_needs_attach (allowed)) &&
+        can_attach_after_mode_change (modem) && !mm_mtk_soc_begin_mutation (modem, task, TRUE))
+        return;
+    mm_base_modem_at_command (modem, command, 30, FALSE, (GAsyncReadyCallback) modes_ready, task);
+}
+
+static gboolean
+set_current_modes_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    g_object_set_data (G_OBJECT (res), MM_MTK_SOC_MUTATION_MODEM, NULL);
+    return g_task_propagate_boolean (G_TASK (res), error);
 }
 
 typedef struct {
@@ -792,7 +853,7 @@ modem_iface_init (MMIfaceModemInterface *iface)
     iface->load_current_modes = load_current_modes;
     iface->load_current_modes_finish = load_current_modes_finish;
     iface->set_current_modes = set_current_modes;
-    iface->set_current_modes_finish = command_finish;
+    iface->set_current_modes_finish = set_current_modes_finish;
     mm_mtk_gen93_setup_bearer (iface);
     if (mm_mtk_soc_radio_enabled ()) {
         mm_mtk_soc_radio_iface_init (iface);
