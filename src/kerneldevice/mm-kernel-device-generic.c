@@ -317,6 +317,10 @@ preload_contents_platform (MMKernelDeviceGeneric *self,
         /* Take first parent with the given platform subsystem as physical device */
         if (!self->priv->physdev_sysfs_path && (g_strcmp0 (current_subsystem, platform) == 0)) {
             self->priv->physdev_sysfs_path = g_strdup (iter);
+            if (g_str_equal (platform, "platform")) {
+                self->priv->physdev_manufacturer = read_sysfs_attribute_as_string (iter, "manufacturer");
+                self->priv->physdev_product = read_sysfs_attribute_as_string (iter, "product");
+            }
             /* stop traversing as soon as the physical device is found */
             break;
         }
