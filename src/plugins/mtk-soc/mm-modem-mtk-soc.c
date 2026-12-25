@@ -467,9 +467,16 @@ voice_iface_init (MMIfaceModemVoiceInterface *iface)
 }
 
 /* The MediaTek SoC modem accepts +CNMI=? before its SIM message service is ready.
- * A premature +CMGF=0 then fails and the generic setup assumes text
- * mode while the modem remains in PDU mode. Retry only the read-only
- * capability query, before selecting either a storage or a format. */
+ * The service may also restart when one radio is power cycled. */
+static gboolean
+sms_service_starting (const GError *error)
+{
+    return g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_UNKNOWN) ||
+           g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_SIM_BUSY) ||
+           g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) ||
+           g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_BUSY);
+}
+
 static gboolean query_sms_storages (GTask *task);
 
 static void
@@ -480,11 +487,7 @@ sms_storages_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     guint retries = GPOINTER_TO_UINT (g_task_get_task_data (task));
 
     response = mm_base_modem_at_command_finish (modem, res, &error);
-    if (error && retries &&
-        (g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_UNKNOWN) ||
-         g_error_matches (error, MM_MESSAGE_ERROR, MM_MESSAGE_ERROR_SIM_BUSY) ||
-         g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) ||
-         g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_BUSY))) {
+    if (error && retries && sms_service_starting (error)) {
         g_error_free (error);
         g_task_set_task_data (task, GUINT_TO_POINTER (retries - 1), NULL);
         g_timeout_add (250, (GSourceFunc) query_sms_storages, task);
@@ -555,11 +558,122 @@ load_supported_storages_finish (MMIfaceModemMessaging *self, GAsyncResult *res,
     return mm_3gpp_parse_cpms_test_response (cpms, mem1, mem2, mem3, error);
 }
 
+typedef struct {
+    gboolean verify;
+    guint    retries;
+} SmsFormat;
+
+static gboolean
+sms_pdu_mode_confirmed (const gchar *response)
+{
+    g_auto(GStrv) lines = NULL;
+    gboolean found = FALSE;
+    guint i;
+
+    if (!response)
+        return FALSE;
+    /* Startup indications may share the readback. Require exactly one
+     * tagged response and reject conflicting or partial values. */
+    lines = g_strsplit_set (response, "\r\n", -1);
+    for (i = 0; lines[i]; i++) {
+        gchar *line = g_strstrip (lines[i]);
+
+        if (!g_str_has_prefix (line, "+CMGF:"))
+            continue;
+        if (found || !g_str_equal (g_strstrip (line + strlen ("+CMGF:")), "0"))
+            return FALSE;
+        found = TRUE;
+    }
+    return found;
+}
+
+static gboolean sms_format_step (GTask *task);
+
+static void
+sms_format_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    SmsFormat *ctx = g_task_get_task_data (task);
+    const gchar *response;
+    g_autoptr(GError) error = NULL;
+
+    response = mm_base_modem_at_command_finish (modem, res, &error);
+    if (g_task_return_error_if_cancelled (task)) {
+        g_object_unref (task);
+        return;
+    }
+    if (error && ctx->retries && sms_service_starting (error)) {
+        ctx->retries--;
+        g_timeout_add (250, (GSourceFunc) sms_format_step, task);
+        return;
+    }
+    if (error)
+        g_task_return_error (task, g_steal_pointer (&error));
+    else if (!ctx->verify) {
+        ctx->verify = TRUE;
+        sms_format_step (task);
+        return;
+    } else if (!sms_pdu_mode_confirmed (response))
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "Could not verify MediaTek SoC modem SMS PDU mode");
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static gboolean
+sms_format_step (GTask *task)
+{
+    MMBaseModem *modem = g_task_get_source_object (task);
+    SmsFormat *ctx = g_task_get_task_data (task);
+    GError *error = NULL;
+
+    if (g_task_return_error_if_cancelled (task))
+        g_object_unref (task);
+    else if (mm_mtk_soc_radio_enabled () && !mm_mtk_soc_slots_require_primary (MM_IFACE_MODEM (modem), &error)) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+    } else
+        mm_base_modem_at_command (modem, ctx->verify ? "+CMGF?" : "+CMGF=0", 3, FALSE,
+                                  (GAsyncReadyCallback) sms_format_ready, task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+setup_sms_format (MMIfaceModemMessaging *self, GAsyncReadyCallback callback, gpointer data)
+{
+    GTask *task;
+    SmsFormat *ctx;
+
+    /* A cached write can outlive an EFUN cycle. Set and read back the
+     * format on every enable, with one retry budget for both commands. */
+    task = g_task_new (self, mm_base_modem_peek_cancellable (MM_BASE_MODEM (self)), callback, data);
+    ctx = g_new0 (SmsFormat, 1);
+    ctx->retries = 20;
+    g_task_set_task_data (task, ctx, g_free);
+    sms_format_step (task);
+}
+
+static gboolean
+setup_sms_format_finish (MMIfaceModemMessaging *self, GAsyncResult *res, GError **error)
+{
+    if (!g_task_propagate_boolean (G_TASK (res), error) ||
+        (mm_mtk_soc_radio_enabled () && !mm_mtk_soc_slots_require_primary (MM_IFACE_MODEM (self), error))) {
+        /* Messaging enable failures are nonfatal to the modem. Block
+         * creation on the unverified list until the next enable. */
+        g_object_set (self, MM_IFACE_MODEM_MESSAGING_SMS_LIST, NULL, NULL);
+        return FALSE;
+    }
+    g_object_set (self, MM_IFACE_MODEM_MESSAGING_SMS_PDU_MODE, TRUE, NULL);
+    return TRUE;
+}
+
 static void
 messaging_iface_init (MMIfaceModemMessagingInterface *iface)
 {
     iface->load_supported_storages = load_supported_storages;
     iface->load_supported_storages_finish = load_supported_storages_finish;
+    iface->setup_sms_format = setup_sms_format;
+    iface->setup_sms_format_finish = setup_sms_format_finish;
 }
 
 /* The private IMS port is deliberately absent from the general data
