@@ -48,3 +48,21 @@ directories, copies the plain U drive, and preserves the original
 directories. A partial published tree or failed migration prevents startup.
 Inspect it offline before retrying. Keep factory contents, identity digests
 and archive bytes out of diagnostic logs.
+
+## SIM access and IMS
+
+Each active SIM uses its own modem's primary AT port. The UICC backend
+opens the application with `+CCHO`, encodes the logical channel in the
+command class byte for `+CGLA`, and closes it with `+CCHC`. An empty
+application ID selects the USIM from EF.DIR. The firmware confirms
+selection without a response template. The caller handles APDU status
+words and any GET RESPONSE requests.
+
+The Gen93 IMS bearer puts the validated P-CSCF addresses in its
+`Ip6Config` under `pcscf`. They follow network order and expire with
+the bearer. IMS authentication and SIP run in the client.
+
+For a lab session, set `MM_MTK_GEN93_MONITOR_VOICE=1` in the daemon's
+environment before connecting the IMS bearer. This enables secondary
+context and QCI checks. The log contains the bearer object path, flags,
+counters and query result classes. The queries are off by default.

@@ -11,19 +11,14 @@
  * GNU General Public License for more details:
  *
  * Copyright (C) 2026 Erik Inkinen <erik.inkinen@erikinkinen.fi>
+ * Copyright (C) 2025 Dan Williams <dan@ioncontrol.co>
  */
 
-#ifndef MM_MTK_SOC_CARD_H
-#define MM_MTK_SOC_CARD_H
+#ifndef MM_MOCK_AT_MODEM_H
+#define MM_MOCK_AT_MODEM_H
 
-#include "mm-base-modem.h"
+#include "mm-broadband-modem.h"
 
-typedef struct {
-    gboolean  (*active) (MMBaseModem *modem);
-    GVariant *(*bearer) (MMBaseModem *modem);
-    gchar    *(*voice)  (MMBaseModem *modem);
-} MMMtkSocImsOps;
+MMBroadbandModem *mock_at_modem_new (GSocket **out_peer);
 
-void mm_mtk_soc_card_init (MMBaseModem *modem, const MMMtkSocImsOps *ops);
-
-#endif
+#endif /* MM_MOCK_AT_MODEM_H */

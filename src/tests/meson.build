@@ -58,7 +58,7 @@ endforeach
 # base call test
 exe = executable(
   'test-base-call',
-  sources: [ 'test-base-call.c', 'fake-modem.c', 'fake-call.c' ],
+  sources: [ 'test-base-call.c', 'fake-modem.c', 'fake-call.c', 'mock-at-modem.c' ],
   include_directories: top_inc,
   dependencies: [libmmbase_dep, libsms_dep],
   c_args: c_args + ['-DIMS_PROVIDER_XML="@0@"'.format(meson.project_source_root() / 'introspection/org.freedesktop.ModemManager1.IMSProvider.xml')],
@@ -66,6 +66,17 @@ exe = executable(
 
 test('test-base-call', exe, suite: 'daemon', env: test_env)
 
+
+if plugins_options['mtk-soc']
+  exe = executable(
+    'test-mtk-soc-uicc',
+    sources: ['mock-at-modem.c', '../plugins/mtk-soc/mm-sim-mtk-soc.c', '../plugins/mtk-soc/tests/test-sim.c'],
+    include_directories: [top_inc, mtk_soc_inc],
+    dependencies: [libmmbase_dep, libsms_dep],
+    c_args: c_args,
+  )
+  test('test-mtk-soc-uicc', exe, suite: 'daemon', env: test_env)
+endif
 
 if get_option('fuzzer')
   fuzzer_tests = ['test-sms-part-3gpp-fuzzer',

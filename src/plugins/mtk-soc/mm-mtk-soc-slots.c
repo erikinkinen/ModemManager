@@ -19,6 +19,8 @@
 #include <errno.h>
 #include "mm-mtk-soc-radio.h"
 
+#include "mm-bind.h"
+#include "mm-sim-mtk-soc.h"
 #include "mm-mtk-soc-slots.h"
 #include "mm-mtk-soc-mux-port.h"
 
@@ -257,7 +259,7 @@ current (MMIfaceModem *self, Slots *s)
     return present (s->cards[s->bank - 1]) || empty_tray (s->mux, s->bank, s->other);
 }
 
-/* IMS, USIM authentication and initial EPS configuration still require
+/* IMS and initial EPS configuration still require
  * an unambiguous single subscription. */
 gboolean
 mm_mtk_soc_slots_exclusive (MMBaseModem *modem, gboolean check_sim)
@@ -388,9 +390,11 @@ load_slots_finish (MMIfaceModem *self, GAsyncResult *res, GPtrArray **out, guint
         MMBaseSim *sim = NULL;
 
         if (present (s->cards[i])) {
-            sim = mm_base_sim_new_initialized (MM_BASE_MODEM (self), G_OBJECT (self),
-                                               i + 1, i + 1 == s->bank,
-                                               NULL, NULL, NULL, NULL, NULL, NULL);
+            sim = g_object_new (MM_TYPE_SIM_MTK_SOC,
+                                MM_BASE_SIM_MODEM, self, MM_BIND_TO, self,
+                                MM_BASE_SIM_SLOT_NUMBER, i + 1,
+                                "active", i + 1 == s->bank, NULL);
+            mm_base_sim_export (sim);
             g_weak_ref_set (&s->sims[i], sim);
         }
         g_ptr_array_add (slots, sim);

@@ -806,16 +806,8 @@ if plugins_options['mtk-soc']
     'mtk-soc/mm-mtk-gen93-ims.c',
     'mtk-soc/mm-mtk-soc-voice.c',
     'mtk-soc/mm-mtk-soc-eaic.c',
-    'mtk-soc/mm-mtk-soc-card.c',
+    'mtk-soc/mm-sim-mtk-soc.c',
     'mtk-soc/mm-call-mtk-soc.c',
-  )
-
-  sources += gnome.gdbus_codegen(
-    'mm-gdbus-mtk-ims',
-    sources: 'mtk-soc/org.freedesktop.ModemManager1.Modem.MtkIms.xml',
-    interface_prefix: 'org.freedesktop.ModemManager1.Modem.',
-    namespace: 'MmGdbus',
-    autocleanup: 'objects',
   )
 
   plugins += {'plugin-mtk-soc': {

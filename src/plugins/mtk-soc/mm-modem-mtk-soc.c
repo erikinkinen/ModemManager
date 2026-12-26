@@ -26,8 +26,8 @@
 #include "mm-mtk-soc-slots.h"
 #include "mm-mtk-gen93-release.h"
 #include "mm-mtk-soc-eaic.h"
-#include "mm-mtk-soc-card.h"
-#include "mm-mtk-gen93-ims.h"
+#include "mm-bind.h"
+#include "mm-sim-mtk-soc.h"
 #include "mm-mt6293.h"
 #include "mm-base-modem-at.h"
 #include "mm-bearer-list.h"
@@ -897,11 +897,20 @@ modem_3gpp_iface_init (MMIfaceModem3gppInterface *iface)
     iface->set_initial_eps_bearer_settings_finish = request_finish;
 }
 
+/* The legacy single-port modem has no slot snapshot to pre-create its SIM. */
+static void
+create_sim (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer data)
+{
+    g_async_initable_new_async (MM_TYPE_SIM_MTK_SOC, G_PRIORITY_DEFAULT, NULL, callback, data,
+                                MM_BASE_SIM_MODEM, self, MM_BIND_TO, self, "active", TRUE, NULL);
+}
+
 static void
 modem_iface_init (MMIfaceModemInterface *iface)
 {
     iface_modem_parent = g_type_interface_peek_parent (iface);
 
+    iface->create_sim = create_sim;
     iface->create_bearer_list = create_bearer_list;
     iface->load_manufacturer = load_manufacturer;
     iface->load_manufacturer_finish = load_manufacturer_finish;
@@ -936,15 +945,12 @@ modem_iface_init (MMIfaceModemInterface *iface)
 static void
 setup_ports (MMBroadbandModem *self)
 {
-    static const MMMtkSocImsOps ops = {
-        .active = mm_mtk_gen93_ims_active,
-        .bearer = mm_mtk_gen93_ims_bearer,
-        .voice = mm_mtk_gen93_ims_voice,
-    };
+    MMPortSerialAt *primary;
 
     MM_BROADBAND_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->setup_ports (self);
-    if (mm_mtk_soc_slots_exclusive (MM_BASE_MODEM (self), FALSE))
-        mm_mtk_soc_card_init (MM_BASE_MODEM (self), &ops);
+    primary = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+    if (primary)
+        mm_port_serial_at_disable_trace (primary);
     mm_mtk_soc_eaic_setup_port (MM_BASE_MODEM (self));
 }
 
