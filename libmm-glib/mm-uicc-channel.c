@@ -136,7 +136,7 @@ open_ready (GDBusConnection *connection, GAsyncResult *res, gpointer user_data)
  * @timeout: channel inactivity timeout in seconds, or zero for the default of 60 seconds
  * @cancellable: (nullable): a #GCancellable
  * @callback: a #GAsyncReadyCallback
- * @user_data: (closure): data for @callback
+ * @user_data: User data to pass to @callback.
  *
  * Opens a logical channel and selects the application. Finish with
  * mm_sim_open_uicc_channel_finish().
@@ -260,7 +260,7 @@ channel_call_ready (GDBusConnection *connection, GAsyncResult *res, gpointer use
  * @command: complete APDU with a class byte encoded for channel zero
  * @cancellable: (nullable): a #GCancellable
  * @callback: a #GAsyncReadyCallback
- * @user_data: (closure): data for @callback
+ * @user_data: User data to pass to @callback.
  *
  * Since: 1.26
  */
@@ -320,7 +320,7 @@ mm_uicc_channel_send_apdu_sync (MMUiccChannel *self, GBytes *command, GCancellab
  * @self: a #MMUiccChannel
  * @cancellable: (nullable): a #GCancellable
  * @callback: a #GAsyncReadyCallback
- * @user_data: (closure): data for @callback
+ * @user_data: User data to pass to @callback.
  *
  * Since: 1.26
  */
