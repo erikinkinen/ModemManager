@@ -962,6 +962,25 @@ create_wwan_port (MMBaseModem *modem, const gchar *name, MMPortType type)
     return MM_BASE_MODEM_CLASS (mm_modem_mtk_soc_parent_class)->create_wwan_port (modem, name, type);
 }
 
+#if defined WITH_SUSPEND_RESUME
+static gboolean
+retain_on_suspend (MMBaseModem *modem)
+{
+    const gchar      *physdev = mm_base_modem_get_physdev (modem);
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *value = NULL;
+    gsize             len;
+
+    /* Both subscriptions use this driver's single retained session.
+     * Older kernels stop it during sleep, so require a positive opt-in. */
+    if (!physdev || !g_str_has_prefix (physdev, "/sys/devices/") || strstr (physdev, "/../"))
+        return FALSE;
+    path = g_build_filename (physdev, "suspend_retention", NULL);
+    return g_file_get_contents (path, &value, &len, NULL) &&
+           (len == 1 || (len == 2 && value[1] == '\n')) && value[0] == '1';
+}
+#endif
+
 static void
 finalize (GObject *object)
 {
@@ -974,6 +993,9 @@ static void
 mm_modem_mtk_soc_class_init (MMModemMtkSocClass *klass)
 {
     G_OBJECT_CLASS (klass)->finalize = finalize;
+#if defined WITH_SUSPEND_RESUME
+    MM_BASE_MODEM_CLASS (klass)->retain_on_suspend = retain_on_suspend;
+#endif
     MM_BASE_MODEM_CLASS (klass)->create_wwan_port = create_wwan_port;
     MM_BROADBAND_MODEM_CLASS (klass)->setup_ports = setup_ports;
 }
