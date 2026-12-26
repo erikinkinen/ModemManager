@@ -393,6 +393,12 @@ c_args = [
   '-DCONNECTIONDIRUSER="@0@"'.format(mm_prefix / mm_pkgsysconfdir / 'connection.d'),
 ]
 
+# Both the daemon and the call list tests use the same sleep monitor.
+if enable_systemd_suspend_resume
+  base_sources += files('mm-sleep-monitor-systemd.c')
+  deps += [gio_unix_dep, libsystemd_dep]
+endif
+
 libmmbase = static_library(
   'mmbase',
   sources: base_sources + daemon_enums_sources,
@@ -450,14 +456,8 @@ if enable_qrtr
   sources += files('mm-qrtr-bus-watcher.c')
 endif
 
-# Additional suspend/resume support via systemd
 if enable_systemd_suspend_resume
-  sources += files('mm-sleep-monitor-systemd.c')
-
-  deps += [
-    gio_unix_dep,
-    libsystemd_dep,
-  ]
+  deps += [gio_unix_dep, libsystemd_dep]
 endif
 
 #suspend/resume support via powerd

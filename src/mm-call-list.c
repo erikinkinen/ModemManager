@@ -27,6 +27,9 @@
 #include "mm-call-list.h"
 #include "mm-base-call.h"
 #include "mm-log.h"
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+# include "mm-sleep-monitor.h"
+#endif
 
 G_DEFINE_TYPE (MMCallList, mm_call_list, G_TYPE_OBJECT)
 
@@ -40,6 +43,9 @@ static guint signals[SIGNAL_LAST];
 struct _MMCallListPrivate {
     /* List of call objects */
     GList *list;
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+    gboolean calls_ongoing;
+#endif
 };
 
 /*****************************************************************************/
@@ -115,6 +121,32 @@ mm_call_list_has_ongoing_calls (MMCallList *self,
     }
     return FALSE;
 }
+
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+
+/* Include provider calls too. Ringing can already be in progress when
+ * the call is added, and terminated calls can outlive their audio path. */
+static void
+sync_sleep_inhibitor (MMCallList *self)
+{
+    gboolean ongoing;
+
+    ongoing = mm_call_list_has_ongoing_calls (self, FALSE);
+    if (ongoing != self->priv->calls_ongoing) {
+        self->priv->calls_ongoing = ongoing;
+        mm_sleep_monitor_update_call_list (ongoing);
+    }
+}
+
+static void
+call_state_changed (MMBaseCall *call,
+                    GParamSpec *pspec,
+                    MMCallList *self)
+{
+    sync_sleep_inhibitor (self);
+}
+
+#endif
 
 GStrv
 mm_call_list_get_paths (MMCallList *self)
@@ -231,11 +263,17 @@ mm_call_list_delete_call (MMCallList   *self,
     }
 
     call = MM_BASE_CALL (l->data);
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+    g_signal_handlers_disconnect_by_func (call, call_state_changed, self);
+#endif
     mm_base_call_unexport (call);
     g_signal_emit (self, signals[SIGNAL_CALL_DELETED], 0, call_path);
 
     g_object_unref (call);
     self->priv->list = g_list_delete_link (self->priv->list, l);
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+    sync_sleep_inhibitor (self);
+#endif
 
     return TRUE;
 }
@@ -247,6 +285,10 @@ mm_call_list_add_call (MMCallList *self,
                      MMBaseCall *call)
 {
     self->priv->list = g_list_prepend (self->priv->list, g_object_ref (call));
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+    g_signal_connect (call, "notify::state", G_CALLBACK (call_state_changed), self);
+    sync_sleep_inhibitor (self);
+#endif
     g_signal_emit (self, signals[SIGNAL_CALL_ADDED], 0,
                    mm_base_call_get_path (call),
                    FALSE);
@@ -275,8 +317,17 @@ dispose (GObject *object)
 {
     MMCallList *self = MM_CALL_LIST (object);
 
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+    GList *l;
+
+    for (l = self->priv->list; l; l = g_list_next (l))
+        g_signal_handlers_disconnect_by_func (l->data, call_state_changed, self);
+#endif
     g_list_free_full (self->priv->list, g_object_unref);
     self->priv->list = NULL;
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+    sync_sleep_inhibitor (self);
+#endif
 
     G_OBJECT_CLASS (mm_call_list_parent_class)->dispose (object);
 }

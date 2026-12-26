@@ -38,6 +38,10 @@ typedef struct _MMSleepMonitorClass    MMSleepMonitorClass;
 GType           mm_sleep_monitor_get_type     (void);
 MMSleepMonitor *mm_sleep_monitor_get          (void);
 
+#if defined WITH_SYSTEMD_SUSPEND_RESUME
+void mm_sleep_monitor_update_call_list (gboolean ongoing);
+#endif
+
 G_END_DECLS
 
 #endif /* __MM_SLEEP_MONITOR_H__ */

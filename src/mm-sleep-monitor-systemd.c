@@ -35,6 +35,12 @@
 #define SD_PATH              "/org/freedesktop/login1"
 #define SD_INTERFACE         "org.freedesktop.login1.Manager"
 
+typedef struct {
+    MMSleepMonitor *monitor;
+    GCancellable   *cancellable;
+    gboolean        retry;
+} CallRequest;
+
 struct _MMSleepMonitor {
     GObject parent_instance;
 
@@ -42,6 +48,12 @@ struct _MMSleepMonitor {
     gint            inhibit_fd;
     MMSleepContext *sleep_ctx;
     guint           sleep_done_id;
+
+    /* Independent of the delay inhibitor used for PrepareForSleep. */
+    guint           active_call_lists;
+    gint            call_fd;
+    CallRequest    *call_request;
+    guint           call_retry_id;
 };
 
 struct _MMSleepMonitorClass {
@@ -140,6 +152,101 @@ take_inhibitor (MMSleepMonitor *self)
                                          self);
 }
 
+static void request_call_inhibitor (MMSleepMonitor *self, gboolean retry);
+
+static void
+release_call_inhibitor (MMSleepMonitor *self)
+{
+    g_clear_handle_id (&self->call_retry_id, g_source_remove);
+    if (self->call_request) {
+        CallRequest *request;
+
+        request = g_steal_pointer (&self->call_request);
+        g_cancellable_cancel (request->cancellable);
+    }
+    if (self->call_fd >= 0) {
+        close (self->call_fd);
+        self->call_fd = -1;
+    }
+}
+
+static gboolean
+retry_call_inhibitor (MMSleepMonitor *self)
+{
+    self->call_retry_id = 0;
+    request_call_inhibitor (self, FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+call_inhibit_done (GObject      *source,
+                   GAsyncResult *result,
+                   gpointer      user_data)
+{
+    CallRequest            *request = user_data;
+    MMSleepMonitor         *self = request->monitor;
+    g_autoptr(GUnixFDList)  fds = NULL;
+    g_autoptr(GVariant)     reply = NULL;
+    g_autoptr(GError)       error = NULL;
+    gint                    handle;
+
+    reply = g_dbus_connection_call_with_unix_fd_list_finish (G_DBUS_CONNECTION (source), &fds, result, &error);
+
+    /* A hangup or logind replacement can race even a successful reply.
+     * Discard stale descriptors without disturbing a newer request. */
+    if (request != self->call_request)
+        goto out;
+    self->call_request = NULL;
+
+    if (reply && fds && g_unix_fd_list_get_length (fds) == 1) {
+        g_variant_get (reply, "(h)", &handle);
+        if (handle == 0)
+            self->call_fd = g_unix_fd_list_get (fds, handle, &error);
+    }
+    if (self->call_fd < 0) {
+        /* logind may still be completing a resume. Never stall the call
+         * or keep retrying indefinitely if access is denied. */
+        if (request->retry)
+            self->call_retry_id = g_timeout_add (1000, (GSourceFunc)retry_call_inhibitor, self);
+        else
+            mm_obj_warn (self, "could not inhibit sleep during calls: %s", error ? error->message : "invalid fd reply");
+    }
+
+out:
+    g_object_unref (request->monitor);
+    g_object_unref (request->cancellable);
+    g_free (request);
+}
+
+static void
+request_call_inhibitor (MMSleepMonitor *self,
+                        gboolean        retry)
+{
+    g_autofree gchar *owner = NULL;
+
+    if (!self->active_call_lists || !self->sd_proxy || self->call_fd >= 0 ||
+        self->call_request || self->call_retry_id)
+        return;
+
+    owner = g_dbus_proxy_get_name_owner (self->sd_proxy);
+    if (!owner)
+        return;
+
+    self->call_request = g_new (CallRequest, 1);
+    self->call_request->monitor = g_object_ref (self);
+    self->call_request->cancellable = g_cancellable_new ();
+    self->call_request->retry = retry;
+
+    g_dbus_connection_call_with_unix_fd_list (g_dbus_proxy_get_connection (self->sd_proxy),
+                                              owner, SD_PATH, SD_INTERFACE, "Inhibit",
+                                              g_variant_new ("(ssss)", "sleep", "ModemManager",
+                                                             _("A voice call is in progress"), "block"),
+                                              G_VARIANT_TYPE ("(h)"),
+                                              G_DBUS_CALL_FLAGS_NO_AUTO_START,
+                                              2000, NULL, self->call_request->cancellable,
+                                              call_inhibit_done, self->call_request);
+}
+
 static void
 cleanup_sleep_context (MMSleepMonitor *self)
 {
@@ -192,6 +299,7 @@ signal_cb (GDBusProxy  *proxy,
     } else {
         mm_obj_msg (self, "system is resuming");
         take_inhibitor (self);
+        request_call_inhibitor (self, TRUE);
         g_signal_emit (self, signals[RESUMING], 0);
     }
 }
@@ -207,10 +315,12 @@ name_owner_cb (GObject    *object,
 
     g_assert (proxy == self->sd_proxy);
 
+    release_call_inhibitor (self);
     owner = g_dbus_proxy_get_name_owner (proxy);
-    if (owner)
+    if (owner) {
         take_inhibitor (self);
-    else
+        request_call_inhibitor (self, TRUE);
+    } else
         drop_inhibitor (self);
     g_free (owner);
 }
@@ -234,8 +344,10 @@ on_proxy_acquired (GObject *object,
     g_signal_connect (self->sd_proxy, "g-signal", G_CALLBACK (signal_cb), self);
 
     owner = g_dbus_proxy_get_name_owner (self->sd_proxy);
-    if (owner)
+    if (owner) {
         take_inhibitor (self);
+        request_call_inhibitor (self, TRUE);
+    }
     g_free (owner);
 }
 
@@ -243,6 +355,7 @@ static void
 mm_sleep_monitor_init (MMSleepMonitor *self)
 {
     self->inhibit_fd = -1;
+    self->call_fd = -1;
     g_dbus_proxy_new_for_bus (G_BUS_TYPE_SYSTEM,
                               G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START |
                               G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES,
@@ -257,6 +370,7 @@ dispose (GObject *object)
 {
     MMSleepMonitor *self = MM_SLEEP_MONITOR (object);
 
+    release_call_inhibitor (self);
     cleanup_sleep_context (self);
     g_clear_object (&self->sd_proxy);
 
@@ -309,4 +423,22 @@ mm_sleep_monitor_class_init (MMSleepMonitorClass *klass)
 
 MM_DEFINE_SINGLETON_GETTER (MMSleepMonitor, mm_sleep_monitor_get, MM_TYPE_SLEEP_MONITOR);
 
-/* ---------------------------------------------------------------------------------------------------- */
+/* Called once per transition between zero and one or more live calls on
+ * each modem. Never start the sleep monitor when disabled at runtime. */
+void
+mm_sleep_monitor_update_call_list (gboolean ongoing)
+{
+    MMSleepMonitor *self = singleton_instance;
+
+    if (!self)
+        return;
+
+    if (ongoing) {
+        if (++self->active_call_lists == 1)
+            request_call_inhibitor (self, TRUE);
+    } else {
+        g_return_if_fail (self->active_call_lists > 0);
+        if (--self->active_call_lists == 0)
+            release_call_inhibitor (self);
+    }
+}
