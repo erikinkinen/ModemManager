@@ -104,6 +104,10 @@ struct _MMBaseModemClass {
     StateOperationFinish disable_finish;
 
 #if defined WITH_SUSPEND_RESUME
+    /* A retained modem delivers all pending indications after resume.
+     * Only used for system sleep, never for power-down or daemon exit. */
+    gboolean (* retain_on_suspend) (MMBaseModem *self);
+
     /* Modem synchronization.
      * When resuming in quick suspend/resume mode,
      * this method triggers a synchronization of all modem interfaces */

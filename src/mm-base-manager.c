@@ -1162,6 +1162,24 @@ device_cleanup_ready (MMDevice               *device,
     manager_cleanup_context_maybe_complete (ctx, task, device, remove);
 }
 
+#if defined WITH_SUSPEND_RESUME
+#define RETAINED_ON_SUSPEND "mm-base-manager-retained-on-suspend"
+
+static gboolean
+retain_on_suspend (MMBaseModem              *modem,
+                   MMBaseManagerCleanupFlags flags)
+{
+    MMBaseModemClass *klass = MM_BASE_MODEM_GET_CLASS (modem);
+    gboolean          retain;
+
+    /* Low-power mode and shutdown explicitly request disabling the modem. */
+    retain = (flags == MM_BASE_MANAGER_CLEANUP_TERSE || flags == MM_BASE_MANAGER_CLEANUP_REMOVE) &&
+             klass->retain_on_suspend && klass->retain_on_suspend (modem);
+    g_object_set_data (G_OBJECT (modem), RETAINED_ON_SUSPEND, GINT_TO_POINTER (retain));
+    return retain;
+}
+#endif
+
 void
 mm_base_manager_cleanup (MMBaseManager             *self,
                          MMBaseManagerCleanupFlags  flags,
@@ -1208,6 +1226,12 @@ mm_base_manager_cleanup (MMBaseManager             *self,
         if (modem) {
             guint count = 0;
 
+#if defined WITH_SUSPEND_RESUME
+            if (retain_on_suspend (modem, flags)) {
+                mm_obj_dbg (modem, "retaining modem and bearers during suspend");
+                continue;
+            }
+#endif
             mm_iface_modem_count_bearers (MM_IFACE_MODEM (modem),
                                           MM_IFACE_MODEM_COUNT_BEARERS_FLAG_ACTIVE,
                                           &count,
@@ -1292,6 +1316,11 @@ mm_base_manager_sync (MMBaseManager *self)
         MMBaseModem *modem;
 
         modem = mm_device_peek_modem (MM_DEVICE (value));
+
+        /* Don't run the unsolicited-event setup or poll the SIM and
+         * bearers ahead of queued indications on a retained session. */
+        if (modem && g_object_steal_data (G_OBJECT (modem), RETAINED_ON_SUSPEND))
+            continue;
 
         /* We just want to start the synchronization, we don't need the result */
         if (modem) {
