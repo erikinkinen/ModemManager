@@ -180,6 +180,14 @@
               Numeric CIDR network prefix (ie, 24, 32, etc), given as an unsigned integer value (signature <literal>"u"</literal>).
             </listitem>
           </varlistentry>
+          <varlistentry><term><literal>"pcscf"</literal></term>
+            <listitem><para>
+              Ordered list of Proxy Call Session Control Function (P-CSCF)
+              server addresses supplied by the network for this IP family,
+              as an array of strings (signature <literal>"as"</literal>).
+              Omitted if unavailable. Since 1.26.
+            </para></listitem>
+          </varlistentry>
           <varlistentry><term><literal>"dns1"</literal></term>
             <listitem>
               IP address of the first DNS server, given as a string value (signature <literal>"s"</literal>).
@@ -253,6 +261,14 @@
             <listitem>
               Numeric CIDR network prefix (ie, 24, 32, etc), given as an unsigned integer value (signature <literal>"u"</literal>).
             </listitem>
+          </varlistentry>
+          <varlistentry><term><literal>"pcscf"</literal></term>
+            <listitem><para>
+              Ordered list of Proxy Call Session Control Function (P-CSCF)
+              server addresses supplied by the network for this IP family,
+              as an array of strings (signature <literal>"as"</literal>).
+              Omitted if unavailable. Since 1.26.
+            </para></listitem>
           </varlistentry>
           <varlistentry><term><literal>"dns1"</literal></term>
             <listitem>

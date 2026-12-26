@@ -46,6 +46,7 @@ G_DEFINE_TYPE (MMBearerIpConfig, mm_bearer_ip_config, G_TYPE_OBJECT);
 #define PROPERTY_DNS1    "dns1"
 #define PROPERTY_DNS2    "dns2"
 #define PROPERTY_DNS3    "dns3"
+#define PROPERTY_PCSCF   "pcscf"
 #define PROPERTY_GATEWAY "gateway"
 #define PROPERTY_MTU     "mtu"
 
@@ -54,6 +55,7 @@ struct _MMBearerIpConfigPrivate {
     gchar *address;
     guint prefix;
     gchar **dns;
+    gchar **pcscf;
     gchar *gateway;
     guint mtu;
 };
@@ -193,6 +195,44 @@ mm_bearer_ip_config_set_dns (MMBearerIpConfig *self,
 /*****************************************************************************/
 
 /**
+ * mm_bearer_ip_config_get_pcscf:
+ * @self: a #MMBearerIpConfig.
+ *
+ * Gets the IP addresses of the Proxy Call Session Control Function
+ * (P-CSCF) servers supplied by the network for this bearer, in order.
+ *
+ * Returns: (transfer none) (array zero-terminated=1) (nullable): the server
+ * addresses, or %NULL if unavailable. The strings are owned by @self.
+ *
+ * Since: 1.26
+ */
+const gchar **
+mm_bearer_ip_config_get_pcscf (MMBearerIpConfig *self)
+{
+    g_return_val_if_fail (MM_IS_BEARER_IP_CONFIG (self), NULL);
+
+    return (const gchar **)self->priv->pcscf;
+}
+
+/**
+ * mm_bearer_ip_config_set_pcscf: (skip)
+ */
+void
+mm_bearer_ip_config_set_pcscf (MMBearerIpConfig *self,
+                               const gchar **pcscf)
+{
+    gchar **copy;
+
+    g_return_if_fail (MM_IS_BEARER_IP_CONFIG (self));
+
+    copy = (pcscf && pcscf[0]) ? g_strdupv ((gchar **)pcscf) : NULL;
+    g_strfreev (self->priv->pcscf);
+    self->priv->pcscf = copy;
+}
+
+/*****************************************************************************/
+
+/**
  * mm_bearer_ip_config_get_gateway:
  * @self: a #MMBearerIpConfig.
  *
@@ -310,6 +350,12 @@ mm_bearer_ip_config_get_dictionary (MMBearerIpConfig *self)
             }
         }
 
+        if (self->priv->pcscf)
+            g_variant_builder_add (&builder,
+                                   "{sv}",
+                                   PROPERTY_PCSCF,
+                                   g_variant_new_strv ((const gchar *const *) self->priv->pcscf, -1));
+
         if (self->priv->gateway)
             g_variant_builder_add (&builder,
                                    "{sv}",
@@ -380,6 +426,10 @@ mm_bearer_ip_config_new_from_dictionary (GVariant *dictionary,
         } else if (g_str_equal (key, PROPERTY_DNS3)) {
             g_free (dns_array[2]);
             dns_array[2] = g_variant_dup_string (value, NULL);
+        } else if (g_str_equal (key, PROPERTY_PCSCF) && g_variant_is_of_type (value, G_VARIANT_TYPE_STRING_ARRAY)) {
+            g_autofree const gchar **pcscf = g_variant_get_strv (value, NULL);
+
+            mm_bearer_ip_config_set_pcscf (self, pcscf);
         } else if (g_str_equal (key, PROPERTY_GATEWAY))
             mm_bearer_ip_config_set_gateway (
                 self,
@@ -442,6 +492,7 @@ finalize (GObject *object)
     g_free (self->priv->address);
     g_free (self->priv->gateway);
     g_strfreev (self->priv->dns);
+    g_strfreev (self->priv->pcscf);
 
     G_OBJECT_CLASS (mm_bearer_ip_config_parent_class)->finalize (object);
 }

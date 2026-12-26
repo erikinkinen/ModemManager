@@ -2,6 +2,7 @@
 # Copyright (C) 2021 Iñigo Martinez <inigomartinez@gmail.com>
 
 test_units = [
+  'bearer-ip-config',
   'common-helpers',
   'pco',
   'location-gps-nmea',

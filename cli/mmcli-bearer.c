@@ -220,6 +220,7 @@ print_bearer_info (MMBearer *bearer)
         gchar        *prefix = NULL;
         const gchar  *gateway = NULL;
         const gchar **dns = NULL;
+        const gchar **pcscf = NULL;
         gchar        *mtu = NULL;
 
         if (ipv4_config) {
@@ -231,6 +232,7 @@ print_bearer_info (MMBearer *bearer)
                 prefix  = g_strdup_printf ("%u", mm_bearer_ip_config_get_prefix (ipv4_config));
                 gateway = mm_bearer_ip_config_get_gateway (ipv4_config);
                 dns     = mm_bearer_ip_config_get_dns (ipv4_config);
+                pcscf   = mm_bearer_ip_config_get_pcscf (ipv4_config);
                 mtu_n   = mm_bearer_ip_config_get_mtu (ipv4_config);
                 if (mtu_n)
                     mtu = g_strdup_printf ("%u", mtu_n);
@@ -242,6 +244,7 @@ print_bearer_info (MMBearer *bearer)
         mmcli_output_string_take  (MMC_F_BEARER_IPV4_CONFIG_PREFIX,  prefix);
         mmcli_output_string       (MMC_F_BEARER_IPV4_CONFIG_GATEWAY, gateway);
         mmcli_output_string_array (MMC_F_BEARER_IPV4_CONFIG_DNS,     dns, FALSE);
+        mmcli_output_string_array (MMC_F_BEARER_IPV4_CONFIG_PCSCF,   pcscf, FALSE);
         mmcli_output_string_take  (MMC_F_BEARER_IPV4_CONFIG_MTU,     mtu);
     }
 
@@ -252,6 +255,7 @@ print_bearer_info (MMBearer *bearer)
         gchar        *prefix = NULL;
         const gchar  *gateway = NULL;
         const gchar **dns = NULL;
+        const gchar **pcscf = NULL;
         gchar        *mtu = NULL;
 
         if (ipv6_config) {
@@ -263,6 +267,7 @@ print_bearer_info (MMBearer *bearer)
                 prefix  = g_strdup_printf ("%u", mm_bearer_ip_config_get_prefix (ipv6_config));
                 gateway = mm_bearer_ip_config_get_gateway (ipv6_config);
                 dns     = mm_bearer_ip_config_get_dns (ipv6_config);
+                pcscf   = mm_bearer_ip_config_get_pcscf (ipv6_config);
                 mtu_n   = mm_bearer_ip_config_get_mtu (ipv6_config);
                 if (mtu_n)
                     mtu = g_strdup_printf ("%u", mtu_n);
@@ -274,6 +279,7 @@ print_bearer_info (MMBearer *bearer)
         mmcli_output_string_take  (MMC_F_BEARER_IPV6_CONFIG_PREFIX,  prefix);
         mmcli_output_string       (MMC_F_BEARER_IPV6_CONFIG_GATEWAY, gateway);
         mmcli_output_string_array (MMC_F_BEARER_IPV6_CONFIG_DNS,     dns, FALSE);
+        mmcli_output_string_array (MMC_F_BEARER_IPV6_CONFIG_PCSCF,   pcscf, FALSE);
         mmcli_output_string_take  (MMC_F_BEARER_IPV6_CONFIG_MTU,     mtu);
     }
 

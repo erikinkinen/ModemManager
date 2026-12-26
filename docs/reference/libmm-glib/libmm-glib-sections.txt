@@ -1493,6 +1493,7 @@ mm_bearer_ip_config_get_method
 mm_bearer_ip_config_get_address
 mm_bearer_ip_config_get_prefix
 mm_bearer_ip_config_get_dns
+mm_bearer_ip_config_get_pcscf
 mm_bearer_ip_config_get_gateway
 mm_bearer_ip_config_get_mtu
 <SUBSECTION Private>
