@@ -21,6 +21,11 @@
 
 #define BUFFER_SIZE 1024
 
+typedef struct {
+    guint count;
+    guint position;
+} CommandStats;
+
 struct _TestPortContext {
     gchar *name;
     GThread *thread;
@@ -33,6 +38,9 @@ struct _TestPortContext {
     GSocketService *socket_service;
     GList *clients;
     GHashTable *commands;
+    GHashTable *counts;
+    guint position;
+    GMutex commands_mutex;
 };
 
 /*****************************************************************************/
@@ -42,9 +50,35 @@ test_port_context_set_command (TestPortContext *self,
                                const gchar *command,
                                const gchar *response)
 {
-    if (G_UNLIKELY (!self->commands))
-        self->commands = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+    g_mutex_lock (&self->commands_mutex);
     g_hash_table_replace (self->commands, g_strdup (command), g_strcompress (response));
+    g_mutex_unlock (&self->commands_mutex);
+}
+
+guint
+test_port_context_command_count (TestPortContext *self, const gchar *command)
+{
+    guint count;
+    CommandStats *stats;
+
+    g_mutex_lock (&self->commands_mutex);
+    stats = g_hash_table_lookup (self->counts, command);
+    count = stats ? stats->count : 0;
+    g_mutex_unlock (&self->commands_mutex);
+    return count;
+}
+
+guint
+test_port_context_command_position (TestPortContext *self, const gchar *command)
+{
+    CommandStats *stats;
+    guint position;
+
+    g_mutex_lock (&self->commands_mutex);
+    stats = g_hash_table_lookup (self->counts, command);
+    position = stats ? stats->position : 0;
+    g_mutex_unlock (&self->commands_mutex);
+    return position;
 }
 
 void
@@ -92,13 +126,14 @@ test_port_context_load_commands (TestPortContext *self,
     g_free (contents);
 }
 
-static const gchar *
+static gchar *
 process_next_command (TestPortContext *ctx,
                       GByteArray *buffer)
 {
     gsize i = 0;
     gchar *command;
-    const gchar *response;
+    gchar *response;
+    CommandStats *stats;
     static const gchar *error_response = "\r\nERROR\r\n";
 
     /* Find command end */
@@ -113,13 +148,22 @@ process_next_command (TestPortContext *ctx,
 
     /* Setup command and lookup response */
     command = g_strndup ((gchar *)buffer->data, i);
-    response = g_hash_table_lookup (ctx->commands, command);
-    g_free (command);
+    g_mutex_lock (&ctx->commands_mutex);
+    response = g_strdup (g_hash_table_lookup (ctx->commands, command));
+    stats = g_hash_table_lookup (ctx->counts, command);
+    if (!stats) {
+        stats = g_new0 (CommandStats, 1);
+        g_hash_table_insert (ctx->counts, command, stats);
+    } else
+        g_free (command);
+    stats->count++;
+    stats->position = ++ctx->position;
+    g_mutex_unlock (&ctx->commands_mutex);
 
     /* Remove command from buffer */
     g_byte_array_remove_range (buffer, 0, i);
 
-    return response ? response : error_response;
+    return response ? response : g_strdup (error_response);
 }
 
 /*****************************************************************************/
@@ -153,25 +197,16 @@ connection_close (Client *client)
 static void
 client_parse_request (Client *client)
 {
-    const gchar *response;
+    while (TRUE) {
+        g_autofree gchar *response = process_next_command (client->ctx, client->buffer);
+        g_autoptr(GError) error = NULL;
 
-    do {
-        response = process_next_command (client->ctx, client->buffer);
-        if (response) {
-            GError *error = NULL;
-
-            if (!g_output_stream_write_all (g_io_stream_get_output_stream (G_IO_STREAM (client->connection)),
-                                            response,
-                                            strlen (response),
-                                            NULL, /* bytes_written */
-                                            NULL, /* cancellable */
-                                            &error)) {
-                g_warning ("Cannot send response to client: %s", error->message);
-                g_error_free (error);
-            }
-        }
-
-    } while (response);
+        if (!response)
+            break;
+        if (!g_output_stream_write_all (g_io_stream_get_output_stream (G_IO_STREAM (client->connection)),
+                                        response, strlen (response), NULL, NULL, &error))
+            g_warning ("Cannot send response to client: %s", error->message);
+    }
 }
 
 static gboolean
@@ -388,8 +423,9 @@ test_port_context_free (TestPortContext *self)
     g_cond_clear (&self->ready_cond);
     g_mutex_clear (&self->ready_mutex);
 
-    if (self->commands)
-        g_hash_table_unref (self->commands);
+    g_mutex_clear (&self->commands_mutex);
+    g_hash_table_unref (self->commands);
+    g_hash_table_unref (self->counts);
     g_list_free_full (self->clients, (GDestroyNotify)client_free);
     if (self->socket) {
         GError *error = NULL;
@@ -415,6 +451,9 @@ test_port_context_new (const gchar *name)
     TestPortContext *self;
 
     self = g_slice_new0 (TestPortContext);
+    g_mutex_init (&self->commands_mutex);
+    self->commands = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+    self->counts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
     self->name = g_strdup (name);
     g_cond_init (&self->ready_cond);
     g_mutex_init (&self->ready_mutex);

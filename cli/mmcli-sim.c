@@ -34,6 +34,7 @@
 #include "mmcli.h"
 #include "mmcli-common.h"
 #include "mmcli-output.h"
+#include "mmcli-sim-uicc.h"
 
 /* Context */
 typedef struct {
@@ -52,8 +53,28 @@ static gboolean enable_pin_flag;
 static gboolean disable_pin_flag;
 static gchar *change_pin_str;
 static gchar *set_preferred_networks_str;
+static gchar *apdu_sequence_str;
+static gboolean list_allowed_apns_flag;
+static gchar *apn_list_aid;
+
+static gboolean
+list_allowed_apns_option (const gchar *option, const gchar *value, gpointer user_data, GError **error)
+{
+    list_allowed_apns_flag = TRUE;
+    g_free (apn_list_aid);
+    apn_list_aid = g_strdup (value);
+    return TRUE;
+}
 
 static GOptionEntry entries[] = {
+    { "sim-send-apdu", 0, 0, G_OPTION_ARG_STRING, &apdu_sequence_str,
+      "Open a logical channel and send one or more hexadecimal APDUs.",
+      "AID,APDU[,APDU...]"
+    },
+    { "sim-list-allowed-apns", 0, G_OPTION_FLAG_OPTIONAL_ARG, G_OPTION_ARG_CALLBACK, list_allowed_apns_option,
+      "Read the APN control list stored on the USIM.",
+      "AID"
+    },
     { "pin", 0, 0, G_OPTION_ARG_STRING, &pin_str,
       "Send PIN code to a given SIM.",
       "[PIN]"
@@ -93,6 +114,7 @@ mmcli_sim_get_option_group (void)
                                 NULL,
                                 NULL);
     g_option_group_add_entries (group, entries);
+    mmcli_sim_uicc_add_control_options (group);
 
     return group;
 }
@@ -110,10 +132,14 @@ mmcli_sim_options_enabled (void)
                  enable_pin_flag +
                  disable_pin_flag +
                  !!change_pin_str +
-                 !!set_preferred_networks_str);
+                 !!set_preferred_networks_str +
+                 !!apdu_sequence_str +
+                 list_allowed_apns_flag +
+                 mmcli_sim_uicc_control_actions ());
 
     if (n_actions == 1) {
-        if (!pin_str && !set_preferred_networks_str) {
+        if (!pin_str && !set_preferred_networks_str && !apdu_sequence_str && !list_allowed_apns_flag &&
+            !mmcli_sim_uicc_control_actions ()) {
             g_printerr ("error: action requires also the PIN code\n");
             exit (EXIT_FAILURE);
         }
@@ -131,7 +157,7 @@ mmcli_sim_options_enabled (void)
         exit (EXIT_FAILURE);
     }
 
-    if (info_flag)
+    if (info_flag || apdu_sequence_str || list_allowed_apns_flag || mmcli_sim_uicc_control_actions ())
         mmcli_force_sync_operation ();
 
     checked = TRUE;
@@ -517,6 +543,21 @@ mmcli_sim_run_synchronous (GDBusConnection *connection)
     mmcli_force_operation_timeout (G_DBUS_PROXY (ctx->sim));
 
     /* Request to get info from SIM? */
+    if (apdu_sequence_str || list_allowed_apns_flag || mmcli_sim_uicc_control_actions ()) {
+        gboolean ok;
+
+        if (mmcli_sim_uicc_control_actions ())
+            ok = mmcli_sim_uicc_run_control (ctx->sim, &error);
+        else
+            ok = mmcli_sim_uicc_run (ctx->sim, apdu_sequence_str, apn_list_aid, &error);
+        if (!ok) {
+            g_printerr ("error: %s\n", error->message);
+            g_error_free (error);
+            exit (EXIT_FAILURE);
+        }
+        return;
+    }
+
     if (info_flag) {
         g_debug ("Printing sim info...");
         print_sim_info (ctx->sim);

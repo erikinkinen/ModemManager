@@ -25,6 +25,10 @@ TestPortContext *test_port_context_new           (const gchar *name);
 void             test_port_context_start         (TestPortContext *self);
 void             test_port_context_stop          (TestPortContext *self);
 void             test_port_context_free          (TestPortContext *self);
+guint            test_port_context_command_count (TestPortContext *self,
+                                                  const gchar *command);
+guint            test_port_context_command_position (TestPortContext *self,
+                                                     const gchar *command);
 
 void             test_port_context_set_command   (TestPortContext *self,
                                                   const gchar *command,

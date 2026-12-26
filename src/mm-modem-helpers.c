@@ -2340,14 +2340,16 @@ mm_3gpp_parse_crsm_response (const gchar *reply,
         return FALSE;
     }
 
-    r = g_regex_new ("\\+CRSM:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*\"?([0-9a-fA-F]+)\"?",
+    r = g_regex_new ("^\\+CRSM:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*(?:,\\s*(\"?)([0-9a-fA-F]*)\\3)?\\s*$",
                      G_REGEX_RAW, 0, NULL);
     g_assert (r != NULL);
 
     if (g_regex_match (r, reply, 0, &match_info) &&
         mm_get_uint_from_match_info (match_info, 1, sw1) &&
-        mm_get_uint_from_match_info (match_info, 2, sw2)) {
-        *hex = mm_get_string_unquoted_from_match_info (match_info, 3);
+        mm_get_uint_from_match_info (match_info, 2, sw2) && *sw1 <= 255 && *sw2 <= 255) {
+        *hex = g_match_info_fetch (match_info, 4);
+        if (!*hex)
+            *hex = g_strdup ("");
     }
 
     if (*hex == NULL) {

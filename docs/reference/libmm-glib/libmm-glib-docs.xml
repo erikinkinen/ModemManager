@@ -178,6 +178,7 @@
     <chapter>
       <title>The SIM object</title>
       <xi:include href="xml/mm-sim.xml"/>
+      <xi:include href="xml/mm-uicc-channel.xml"/>
       <xi:include href="xml/mm-sim-preferred-network.xml"/>
     </chapter>
 
@@ -283,6 +284,12 @@
     <xi:include href="xml/MmGdbusSim.xml"/>
     <xi:include href="xml/MmGdbusSimProxy.xml"/>
     <xi:include href="xml/MmGdbusSimSkeleton.xml"/>
+    <xi:include href="xml/MmGdbusSimUicc.xml"/>
+    <xi:include href="xml/MmGdbusSimUiccProxy.xml"/>
+    <xi:include href="xml/MmGdbusSimUiccSkeleton.xml"/>
+    <xi:include href="xml/MmGdbusUiccChannel.xml"/>
+    <xi:include href="xml/MmGdbusUiccChannelProxy.xml"/>
+    <xi:include href="xml/MmGdbusUiccChannelSkeleton.xml"/>
 
     <xi:include href="xml/MmGdbusSms.xml"/>
     <xi:include href="xml/MmGdbusSmsProxy.xml"/>

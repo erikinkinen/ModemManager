@@ -166,6 +166,17 @@
            send_interface="org.freedesktop.ModemManager1.Modem.Oma"
            send_member="CancelSession"/>
 
+    <!-- UICC access requires the Uicc policy rule. The channel methods
+         check the unique bus name of the connection that opened it. -->
+    <allow send_destination="org.freedesktop.ModemManager1"
+           send_interface="org.freedesktop.ModemManager1.Sim.Uicc"/>
+    <allow send_destination="org.freedesktop.ModemManager1"
+           send_interface="org.freedesktop.ModemManager1.UiccChannel"
+           send_member="SendApdu"/>
+    <allow send_destination="org.freedesktop.ModemManager1"
+           send_interface="org.freedesktop.ModemManager1.UiccChannel"
+           send_member="Close"/>
+
     <!-- org.freedesktop.ModemManager1.Sim.xml -->
 
     <!-- Protected by the Device.Control policy rule -->

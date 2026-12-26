@@ -244,6 +244,8 @@ gchar    *mm_new_iso8601_time                    (guint      year,
 /* Type checkers and conversion utilities */
 
 gint      mm_utils_hex2byte   (const gchar *hex);
+gboolean  mm_utils_next_ber_tlv (const guint8 **cursor, gsize *remaining, guint *tag, const guint8 **value, gsize *length);
+
 guint8   *mm_utils_hexstr2bin (const gchar *hex, gssize len, gsize *out_len, GError **error);
 gchar    *mm_utils_bin2hexstr (const guint8 *bin, gsize len);
 gboolean  mm_utils_ishexstr   (const gchar *hex);

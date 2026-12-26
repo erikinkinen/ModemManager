@@ -52,6 +52,12 @@ struct _MMBaseSim {
 struct _MMBaseSimClass {
     MmGdbusSimSkeletonClass parent;
 
+    /* Logical channel operations. The task contains an MMUiccCommand. */
+    void (* uicc_command) (MMBaseSim *self, GTask *task);
+    void (* uicc_load_usim_aid) (MMBaseSim *self, GTask *task);
+    void (* uicc_control) (MMBaseSim *self, GTask *task);
+    guint uicc_control_mask;
+
     /* Wait SIM ready (async) */
     void     (* wait_sim_ready)        (MMBaseSim            *self,
                                         GAsyncReadyCallback   callback,

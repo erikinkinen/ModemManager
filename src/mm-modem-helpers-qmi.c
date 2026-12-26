@@ -22,6 +22,7 @@
 
 #include "mm-modem-helpers-qmi.h"
 #include "mm-modem-helpers.h"
+#include "mm-sim-uicc.h"
 #include "mm-error-helpers.h"
 #include "mm-enums-types.h"
 #include "mm-flags-types.h"
@@ -2909,6 +2910,112 @@ mm_firmware_unique_id_to_qmi_unique_id (const gchar  *unique_id,
 }
 
 /*****************************************************************************/
+
+gboolean
+mm_qmi_uim_get_slot_identifiers (const QmiPhysicalSlotStatusSlot      *status,
+                                 const QmiPhysicalSlotInformationSlot *info,
+                                 const QmiSlotEidElement              *slot_eid,
+                                 MMSimType                            *sim_type,
+                                 gchar                               **iccid,
+                                 gchar                               **eid,
+                                 GError                              **error)
+{
+    *sim_type = MM_SIM_TYPE_UNKNOWN;
+    *iccid = NULL;
+    *eid = NULL;
+
+    /* The ICCID identifies a profile. A present eUICC may have none.
+     * Older devices may return the ICCID without reporting card presence. */
+    if (status->physical_card_status == QMI_UIM_PHYSICAL_CARD_STATE_ABSENT ||
+        (status->physical_card_status != QMI_UIM_PHYSICAL_CARD_STATE_PRESENT && !status->iccid->len))
+        return FALSE;
+
+    if (status->iccid->len) {
+        g_autofree gchar *raw_iccid = NULL;
+
+        /* Keep hexadecimal digits in the operator-specific part. */
+        raw_iccid = mm_utils_bin2hexstr ((const guint8 *) status->iccid->data, status->iccid->len);
+        *iccid = mm_3gpp_parse_iccid (raw_iccid, error);
+        if (!*iccid)
+            return FALSE;
+    }
+
+    if (info)
+        *sim_type = info->is_euicc ? MM_SIM_TYPE_ESIM : MM_SIM_TYPE_PHYSICAL;
+    if ((!info || info->is_euicc) && slot_eid && slot_eid->eid->len) {
+        *eid = mm_decode_eid (slot_eid->eid->data, slot_eid->eid->len);
+        if (*eid)
+            *sim_type = MM_SIM_TYPE_ESIM;
+    }
+    return TRUE;
+}
+
+/*****************************************************************************/
+
+/* Older modems may expose card status without a physical slot map. Use the
+ * primary provisioning session, or the sole present card for an eUICC without
+ * a provisioned application. Never guess between multiple present cards. */
+guint
+mm_qmi_uim_get_logical_slot (GArray *cards, guint16 primary, GError **error)
+{
+    guint index = primary >> 8;
+    guint slot = 0;
+    guint i;
+
+    if (index != 0xff && index < cards->len &&
+        g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, index).card_state == QMI_UIM_CARD_STATE_PRESENT)
+        return index + 1;
+    for (i = 0; i < cards->len; i++) {
+        if (g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, i).card_state != QMI_UIM_CARD_STATE_PRESENT)
+            continue;
+        if (slot) {
+            g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "Cannot identify the active UICC slot");
+            return 0;
+        }
+        slot = i + 1;
+    }
+    if (!slot)
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No UICC present");
+    return slot;
+}
+
+GBytes *
+mm_qmi_uim_get_slot_usim_aid (GArray  *cards,
+                              guint    slot,
+                              guint16  primary,
+                              guint16  secondary,
+                              GError **error)
+{
+    const QmiMessageUimGetCardStatusOutputCardStatusCardsElement *card;
+    const guint16                                                 sessions[] = { primary, secondary };
+    guint                                                         i;
+
+    if (!slot || slot > cards->len)
+        goto missing;
+    card = &g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, slot - 1);
+    if (card->card_state != QMI_UIM_CARD_STATE_PRESENT)
+        goto missing;
+
+    for (i = 0; i < G_N_ELEMENTS (sessions); i++) {
+        const QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 *app;
+        guint                                                                              app_index;
+
+        /* The high byte identifies the card and the low byte the application. */
+        if (sessions[i] == G_MAXUINT16 || (guint) (sessions[i] >> 8) != slot - 1)
+            continue;
+        app_index = sessions[i] & 0xff;
+        if (app_index >= card->applications->len)
+            continue;
+        app = &g_array_index (card->applications, QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2, app_index);
+        if (app->type == QMI_UIM_CARD_APPLICATION_TYPE_USIM && app->application_identifier_value &&
+            mm_uicc_is_usim_aid ((const guint8 *) app->application_identifier_value->data, app->application_identifier_value->len))
+            return g_bytes_new (app->application_identifier_value->data, app->application_identifier_value->len);
+    }
+
+missing:
+    g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No active USIM application in slot %u", slot);
+    return NULL;
+}
 
 gboolean
 mm_qmi_uim_get_card_status_output_parse (gpointer                           log_object,

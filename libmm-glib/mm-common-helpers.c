@@ -2041,6 +2041,45 @@ mm_utils_hex2byte (const gchar *hex)
     return (a << 4) | b;
 }
 
+/* ISO 7816-4 definite-length BER-TLV. Skip unknown tags in an FCP template. */
+gboolean
+mm_utils_next_ber_tlv (const guint8 **cursor, gsize *remaining, guint *tag, const guint8 **value, gsize *length)
+{
+    const guint8 *p = *cursor;
+    gsize left = *remaining;
+    guint n;
+
+    if (left < 2)
+        return FALSE;
+    *tag = *p++;
+    left--;
+    if ((*tag & 0x1f) == 0x1f) {
+        do {
+            if (left < 2 || *tag > (G_MAXUINT >> 8))
+                return FALSE;
+            *tag = (*tag << 8) | *p++;
+            left--;
+        } while (*tag & 0x80);
+    }
+    *length = *p++;
+    left--;
+    if (*length & 0x80) {
+        n = *length & 0x7f;
+        if (!n || n > sizeof (gsize) || n > left)
+            return FALSE;
+        *length = 0;
+        left -= n;
+        while (n--)
+            *length = (*length << 8) | *p++;
+    }
+    if (*length > left)
+        return FALSE;
+    *value = p;
+    *cursor = p + *length;
+    *remaining = left - *length;
+    return TRUE;
+}
+
 guint8 *
 mm_utils_hexstr2bin (const gchar  *hex,
                      gssize        len,

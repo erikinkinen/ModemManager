@@ -31,6 +31,7 @@
 #include "mm-log-object.h"
 #include "mm-modem-helpers-mbim.h"
 #include "mm-sim-mbim.h"
+#include "mm-sim-uicc.h"
 #include "mm-bind.h"
 
 #define MS_UICC_LOW_LEVEL_SUPPORTED_VERSION 0x01
@@ -87,6 +88,139 @@ peek_device (gpointer self,
 
     *o_device = mm_port_mbim_peek_device (port);
     return TRUE;
+}
+
+static void
+uicc_control_ready (MbimDevice *device, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    MMUiccControl *control = g_task_get_task_data (task);
+    g_autoptr(MbimMessage) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    GVariant *result = NULL;
+
+    reply = mbim_device_command_finish (device, res, &error);
+    if (reply)
+        result = mm_mbim_uicc_control_response (control, reply, &error);
+    if (result)
+        g_task_return_pointer (task, result, (GDestroyNotify) g_variant_unref);
+    else
+        g_task_return_error (task, g_steal_pointer (&error));
+}
+
+static void
+uicc_control (MMBaseSim *sim, GTask *task)
+{
+    MMUiccControl *control = g_task_get_task_data (task);
+    g_autoptr(MMBaseModem) modem = NULL;
+    g_autoptr(MbimMessage) request = NULL;
+    g_autoptr(GError) error = NULL;
+    MMPortMbim *port;
+    MbimDevice *device;
+
+    g_object_get (sim, MM_BASE_SIM_MODEM, &modem, NULL);
+    port = mm_broadband_modem_mbim_peek_port_mbim (MM_BROADBAND_MODEM_MBIM (modem));
+    if (!port || !(device = mm_port_mbim_peek_device (port))) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "No open MBIM port");
+        return;
+    }
+    request = mm_mbim_uicc_control_request (control, &error);
+    if (!request)
+        g_task_return_error (task, g_steal_pointer (&error));
+    else
+        mbim_device_command (device, request, 30, g_task_get_cancellable (task),
+                             (GAsyncReadyCallback) uicc_control_ready, g_object_ref (task));
+}
+
+/* Low-level UICC channels opened on behalf of D-Bus clients use a separate
+ * group from the channel used to read the EID. */
+#define UICC_CLIENT_CHANNEL_GROUP 2
+
+static void
+uicc_command_ready (MbimDevice *device, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    MMUiccCommand *cmd = g_task_get_task_data (task);
+    g_autoptr(MbimMessage) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    guint32 status = 0, size = 0, number = 0;
+    const guint8 *data = NULL;
+
+    reply = mbim_device_command_finish (device, res, &error);
+    if (!reply || !mbim_message_response_get_result (reply, MBIM_MESSAGE_TYPE_COMMAND_DONE, &error))
+        goto out;
+    switch (cmd->operation) {
+    case MM_UICC_OPEN:
+        if (!mbim_message_ms_uicc_low_level_access_open_channel_response_parse (
+                reply, &status, &number, &size, &data, &error))
+            goto out;
+        cmd->channel = number;
+        break;
+    case MM_UICC_SEND:
+        if (!mbim_message_ms_uicc_low_level_access_apdu_response_parse (reply, &status, &size, &data, &error))
+            goto out;
+        break;
+    case MM_UICC_CLOSE:
+        if (!mbim_message_ms_uicc_low_level_access_close_channel_response_parse (reply, &status, &error))
+            goto out;
+        if (!mm_uicc_status_success (status & 0xff, (status >> 8) & 0xff))
+            g_set_error (&error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                         "Close channel returned %02X%02X", status & 0xff, (status >> 8) & 0xff);
+        break;
+    default:
+        g_assert_not_reached ();
+    }
+    if (cmd->operation != MM_UICC_CLOSE)
+        cmd->response = mm_uicc_response (data, size, status & 0xff, (status >> 8) & 0xff);
+out:
+    if (error)
+        g_task_return_error (task, g_steal_pointer (&error));
+    else
+        g_task_return_boolean (task, TRUE);
+}
+
+static void
+uicc_command (MMBaseSim *sim, GTask *task)
+{
+    MMUiccCommand *cmd = g_task_get_task_data (task);
+    g_autoptr(MMBaseModem) modem = NULL;
+    g_autoptr(MbimMessage) request = NULL;
+    g_autoptr(GError) error = NULL;
+    MMPortMbim *port;
+    MbimDevice *device;
+    const guint8 *data;
+    gsize size;
+
+    if (mm_sim_uicc_resolve_usim (sim, task, uicc_command))
+        return;
+    g_object_get (sim, MM_BASE_SIM_MODEM, &modem, NULL);
+    port = mm_broadband_modem_mbim_peek_port_mbim (MM_BROADBAND_MODEM_MBIM (modem));
+    if (!port || !(device = mm_port_mbim_peek_device (port))) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "No open MBIM port");
+        return;
+    }
+    switch (cmd->operation) {
+    case MM_UICC_OPEN:
+        data = g_bytes_get_data (cmd->data, &size);
+        request = mbim_message_ms_uicc_low_level_access_open_channel_set_new (
+            size, data, cmd->p2, UICC_CLIENT_CHANNEL_GROUP, &error);
+        break;
+    case MM_UICC_SEND:
+        request = mm_mbim_uicc_apdu_request (cmd->channel, cmd->data, &error);
+        break;
+    case MM_UICC_CLOSE:
+        request = mbim_message_ms_uicc_low_level_access_close_channel_set_new (
+            cmd->channel, UICC_CLIENT_CHANNEL_GROUP, &error);
+        break;
+    default:
+        g_assert_not_reached ();
+    }
+    if (!request) {
+        g_task_return_error (task, g_steal_pointer (&error));
+        return;
+    }
+    mbim_device_command (device, request, 30, g_task_get_cancellable (task),
+                         (GAsyncReadyCallback) uicc_command_ready, g_object_ref (task));
 }
 
 static void
@@ -1818,12 +1952,43 @@ dispose (GObject *object)
 }
 
 static void
+usim_info_ready (MMSimMbim *sim, GAsyncResult *res, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    g_autoptr(GError) error = NULL;
+    GByteArray *aid;
+
+    if (!preload_subscriber_info_finish (sim, res, &error))
+        g_task_return_error (task, g_steal_pointer (&error));
+    else if (sim->priv->application_id_error)
+        g_task_return_error (task, g_error_copy (sim->priv->application_id_error));
+    else if ((aid = sim->priv->application_id))
+        g_task_return_pointer (task, g_bytes_new (aid->data, aid->len), (GDestroyNotify) g_bytes_unref);
+    else
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "No active UICC application");
+}
+
+static void
+uicc_load_usim_aid (MMBaseSim *sim, GTask *task)
+{
+    preload_subscriber_info (MM_SIM_MBIM (sim), (GAsyncReadyCallback) usim_info_ready, g_object_ref (task));
+}
+
+static void
 mm_sim_mbim_class_init (MMSimMbimClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS (klass);
     MMBaseSimClass *base_sim_class = MM_BASE_SIM_CLASS (klass);
 
     g_type_class_add_private (object_class, sizeof (MMSimMbimPrivate));
+    base_sim_class->uicc_command = uicc_command;
+    base_sim_class->uicc_load_usim_aid = uicc_load_usim_aid;
+    base_sim_class->uicc_control = uicc_control;
+    base_sim_class->uicc_control_mask = (MM_UICC_CONTROL_MASK (MM_UICC_GET_ATR) |
+                                         MM_UICC_CONTROL_MASK (MM_UICC_GET_CAPABILITIES) |
+                                         MM_UICC_CONTROL_MASK (MM_UICC_SET_CAPABILITIES) |
+                                         MM_UICC_CONTROL_MASK (MM_UICC_GET_PASSTHROUGH) |
+                                         MM_UICC_CONTROL_MASK (MM_UICC_SET_PASSTHROUGH));
 
     object_class->finalize = finalize;
     object_class->dispose = dispose;

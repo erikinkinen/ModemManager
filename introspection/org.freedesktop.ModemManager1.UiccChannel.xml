@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: LGPL-2.0-or-later -->
+<node name="/">
+  <!--
+      org.freedesktop.ModemManager1.UiccChannel:
+      @short_description: A client-owned logical channel on a UICC.
+
+      Only the D-Bus connection that opened the channel may use it. Operations
+      on one channel must be issued sequentially.
+      Since: 1.26
+  -->
+  <interface name="org.freedesktop.ModemManager1.UiccChannel">
+    <!--
+        SessionId:
+
+        Logical channel number allocated by the card, from 1 to 19. It is
+        valid for the lifetime of this object. Send commands to the object
+        path returned by OpenChannel.
+        Since: 1.26
+    -->
+    <property name="SessionId" type="y" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="const"/>
+    </property>
+    <!--
+        SendApdu:
+        @command: Complete command APDU with the class byte encoded for channel zero.
+        @response: Response data followed by SW1 and SW2.
+
+        ModemManager encodes the logical channel. MANAGE CHANNEL is reserved
+        for the daemon. A card-reported failure is returned in SW1 and SW2.
+        The caller constructs the secure messaging payload and indicates the
+        mode in the class byte. If the scheme authenticates the class byte,
+        account for SessionId when computing the message authentication code.
+        The transport must support that mode on the allocated channel,
+        otherwise the call returns an Unsupported error.
+        Since: 1.26
+    -->
+    <method name="SendApdu">
+      <arg name="command" type="ay" direction="in"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+      <arg name="response" type="ay" direction="out"><annotation name="org.gtk.GDBus.C.ForceGVariant" value="true"/></arg>
+    </method>
+    <!--
+        Close:
+        Releases the logical channel and removes this object.
+        Since: 1.26
+    -->
+    <method name="Close"/>
+  </interface>
+</node>

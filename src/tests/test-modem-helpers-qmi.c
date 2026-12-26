@@ -2165,6 +2165,130 @@ test_mm_bands_to_qmi_cdma_generic (void)
 
 /*****************************************************************************/
 
+static void
+test_uim_slot_identifiers (void)
+{
+    static const guint8 iccid_bytes[] = { 0x98, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54, 0xf6 };
+    static const guint8 eid_bytes[16] = { 0x89, 0x01 };
+    static const gchar  eid_str[] = "89010000000000000000000000000000";
+    static const QmiPhysicalSlotInformationSlot euicc = { .is_euicc = TRUE };
+    static const QmiPhysicalSlotInformationSlot psim = { .is_euicc = FALSE };
+    static const struct {
+        QmiUimPhysicalCardState                state;
+        const QmiPhysicalSlotInformationSlot  *info;
+        gboolean                               has_eid;
+        guint                                  iccid_len;
+        gboolean                               present;
+        MMSimType                              sim_type;
+        const gchar                           *iccid;
+        const gchar                           *eid;
+    } cases[] = {
+        { QMI_UIM_PHYSICAL_CARD_STATE_PRESENT, &euicc, TRUE,  0, TRUE,  MM_SIM_TYPE_ESIM,     NULL, eid_str },
+        { QMI_UIM_PHYSICAL_CARD_STATE_PRESENT, &euicc, FALSE, 0, TRUE,  MM_SIM_TYPE_ESIM,     NULL, NULL },
+        { QMI_UIM_PHYSICAL_CARD_STATE_PRESENT, NULL,   TRUE,  0, TRUE,  MM_SIM_TYPE_ESIM,     NULL, eid_str },
+        { QMI_UIM_PHYSICAL_CARD_STATE_PRESENT, &psim,  FALSE, 0, TRUE,  MM_SIM_TYPE_PHYSICAL, NULL, NULL },
+        { QMI_UIM_PHYSICAL_CARD_STATE_ABSENT,  &euicc, TRUE,  sizeof (iccid_bytes),
+          FALSE, MM_SIM_TYPE_UNKNOWN, NULL, NULL },
+        { QMI_UIM_PHYSICAL_CARD_STATE_UNKNOWN, NULL,   FALSE, 0, FALSE, MM_SIM_TYPE_UNKNOWN,  NULL, NULL },
+        { QMI_UIM_PHYSICAL_CARD_STATE_UNKNOWN, NULL,   FALSE, sizeof (iccid_bytes),
+          TRUE,  MM_SIM_TYPE_UNKNOWN, "8901234567890123456", NULL },
+    };
+    g_autoptr(GArray) eid_data = g_array_new (FALSE, FALSE, sizeof (guint8));
+    QmiSlotEidElement slot_eid = { .eid = eid_data };
+    guint             i;
+
+    g_array_append_vals (eid_data, eid_bytes, sizeof (eid_bytes));
+    for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+        g_autoptr(GArray)         iccid_data = g_array_new (FALSE, FALSE, sizeof (guint8));
+        QmiPhysicalSlotStatusSlot status = { .physical_card_status = cases[i].state, .iccid = iccid_data };
+        g_autofree gchar         *iccid = NULL;
+        g_autofree gchar         *eid = NULL;
+        g_autoptr(GError)         error = NULL;
+        MMSimType                 sim_type;
+
+        g_array_append_vals (iccid_data, iccid_bytes, cases[i].iccid_len);
+        g_assert_cmpint (mm_qmi_uim_get_slot_identifiers (&status, cases[i].info, cases[i].has_eid ? &slot_eid : NULL,
+                                                          &sim_type, &iccid, &eid, &error), ==, cases[i].present);
+        g_assert_no_error (error);
+        g_assert_cmpint (sim_type, ==, cases[i].sim_type);
+        g_assert_cmpstr (iccid, ==, cases[i].iccid);
+        g_assert_cmpstr (eid, ==, cases[i].eid);
+    }
+}
+
+static void
+test_uicc_slot_usim_aid (void)
+{
+    static const guint8 primary_aid[] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0x01 };
+    static const guint8 secondary_aid[] = { 0xa0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02, 0x02 };
+    QmiMessageUimGetCardStatusOutputCardStatusCardsElement                      card = { 0 };
+    QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 app = { 0 };
+    g_autoptr(GArray) cards = g_array_new (FALSE, FALSE, sizeof (card));
+    g_autoptr(GArray) first_apps = g_array_new (FALSE, FALSE, sizeof (app));
+    g_autoptr(GArray) second_apps = g_array_new (FALSE, FALSE, sizeof (app));
+    g_autoptr(GArray) first_aid = g_array_new (FALSE, FALSE, sizeof (guint8));
+    g_autoptr(GArray) second_aid = g_array_new (FALSE, FALSE, sizeof (guint8));
+    g_autoptr(GBytes) aid = NULL;
+    g_autoptr(GError) error = NULL;
+
+    card.card_state = QMI_UIM_CARD_STATE_PRESENT;
+    app.type = QMI_UIM_CARD_APPLICATION_TYPE_USIM;
+    app.application_identifier_value = g_array_append_vals (first_aid, primary_aid, sizeof (primary_aid));
+    card.applications = g_array_append_val (first_apps, app);
+    g_array_append_val (cards, card);
+
+    app.type = QMI_UIM_CARD_APPLICATION_TYPE_ISIM;
+    app.application_identifier_value = NULL;
+    g_array_append_val (second_apps, app);
+    app.type = QMI_UIM_CARD_APPLICATION_TYPE_USIM;
+    app.application_identifier_value = g_array_append_vals (second_aid, secondary_aid, sizeof (secondary_aid));
+    card.applications = g_array_append_val (second_apps, app);
+    g_array_append_val (cards, card);
+
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 1, 0x0000, 0x0101, &error);
+    g_assert_no_error (error);
+    g_assert_cmpmem (g_bytes_get_data (aid, NULL), g_bytes_get_size (aid), primary_aid, sizeof (primary_aid));
+    g_clear_pointer (&aid, g_bytes_unref);
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 2, 0x0000, 0x0101, &error);
+    g_assert_no_error (error);
+    g_assert_cmpmem (g_bytes_get_data (aid, NULL), g_bytes_get_size (aid), secondary_aid, sizeof (secondary_aid));
+    g_clear_pointer (&aid, g_bytes_unref);
+
+    /* Neither an unprovisioned slot nor an ISIM should select the other card's USIM. */
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 2, 0x0000, 0xffff, &error);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND);
+    g_assert_null (aid);
+    g_clear_error (&error);
+    aid = mm_qmi_uim_get_slot_usim_aid (cards, 2, 0x0000, 0x0100, &error);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND);
+    g_assert_null (aid);
+}
+
+static void
+test_uicc_logical_slot (void)
+{
+    QmiMessageUimGetCardStatusOutputCardStatusCardsElement card = { 0 };
+    g_autoptr(GArray) cards = g_array_new (FALSE, FALSE, sizeof (card));
+    g_autoptr(GError) error = NULL;
+
+    card.card_state = QMI_UIM_CARD_STATE_ABSENT;
+    g_array_append_val (cards, card);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0xffff, &error), ==, 0);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND);
+    g_clear_error (&error);
+
+    card.card_state = QMI_UIM_CARD_STATE_PRESENT;
+    g_array_append_val (cards, card);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0xffff, &error), ==, 2);
+    g_assert_no_error (error);
+
+    g_array_append_val (cards, card);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0x0200, &error), ==, 3);
+    g_assert_no_error (error);
+    g_assert_cmpuint (mm_qmi_uim_get_logical_slot (cards, 0xffff, &error), ==, 0);
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED);
+}
+
 int main (int argc, char **argv)
 {
     setlocale (LC_ALL, "");
@@ -2247,6 +2371,10 @@ int main (int argc, char **argv)
     g_test_add_func ("/MM/qmi/mm-bands-to-qmi/eutran/telit/fn990",      test_mm_bands_to_qmi_eutran_telit_fn990);
     g_test_add_func ("/MM/qmi/mm-bands-to-qmi/eutran/telit/fn990-b106", test_mm_bands_to_qmi_eutran_telit_fn990_b106);
     g_test_add_func ("/MM/qmi/mm-bands-to-qmi/cdma/generic",            test_mm_bands_to_qmi_cdma_generic);
+
+    g_test_add_func ("/MM/qmi/uim/slot-identifiers", test_uim_slot_identifiers);
+    g_test_add_func ("/MM/qmi/uicc/logical-slot", test_uicc_logical_slot);
+    g_test_add_func ("/MM/qmi/uicc/slot-usim-aid", test_uicc_slot_usim_aid);
 
     return g_test_run ();
 }

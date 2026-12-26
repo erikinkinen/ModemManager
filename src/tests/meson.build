@@ -17,6 +17,7 @@ test_units = {
   'sms-part-cdma': libhelpers_dep,
   'sms-list': libsms_dep,
   'udev-rules': libkerneldevice_dep,
+  'uicc': libhelpers_dep,
 }
 
 deps = [

@@ -29,6 +29,7 @@
 
 /* Authorizations */
 #define MM_AUTHORIZATION_MANAGER_CONTROL "org.freedesktop.ModemManager1.Control"
+#define MM_AUTHORIZATION_UICC            "org.freedesktop.ModemManager1.Uicc"
 #define MM_AUTHORIZATION_DEVICE_CONTROL  "org.freedesktop.ModemManager1.Device.Control"
 #define MM_AUTHORIZATION_CONTACTS        "org.freedesktop.ModemManager1.Contacts"
 #define MM_AUTHORIZATION_MESSAGING       "org.freedesktop.ModemManager1.Messaging"

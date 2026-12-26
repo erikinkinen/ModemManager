@@ -1689,6 +1689,9 @@ mm_sim_change_pin_sync
 mm_sim_set_preferred_networks
 mm_sim_set_preferred_networks_finish
 mm_sim_set_preferred_networks_sync
+mm_sim_open_uicc_channel
+mm_sim_open_uicc_channel_finish
+mm_sim_open_uicc_channel_sync
 <SUBSECTION Standard>
 MMSimClass
 MM_IS_SIM
@@ -1698,6 +1701,26 @@ MM_SIM_CLASS
 MM_SIM_GET_CLASS
 MM_TYPE_SIM
 mm_sim_get_type
+</SECTION>
+
+<SECTION>
+<FILE>mm-uicc-channel</FILE>
+<TITLE>MMUiccChannel</TITLE>
+MMUiccChannel
+mm_uicc_channel_get_path
+mm_uicc_channel_get_session_id
+mm_uicc_channel_send_apdu
+mm_uicc_channel_send_apdu_finish
+mm_uicc_channel_send_apdu_sync
+mm_uicc_channel_close
+mm_uicc_channel_close_finish
+mm_uicc_channel_close_sync
+<SUBSECTION Standard>
+MM_TYPE_UICC_CHANNEL
+MM_IS_UICC_CHANNEL
+MM_UICC_CHANNEL
+MMUiccChannelClass
+mm_uicc_channel_get_type
 </SECTION>
 
 <SECTION>
@@ -4130,6 +4153,157 @@ MM_GDBUS_SIM_SKELETON_GET_CLASS
 MM_GDBUS_TYPE_SIM_SKELETON
 MmGdbusSimSkeletonPrivate
 mm_gdbus_sim_skeleton_get_type
+</SECTION>
+
+<SECTION>
+<FILE>MmGdbusSimUicc</FILE>
+<TITLE>MmGdbusSimUicc</TITLE>
+MmGdbusSimUicc
+MmGdbusSimUiccIface
+<SUBSECTION Methods>
+mm_gdbus_sim_uicc_call_open_channel
+mm_gdbus_sim_uicc_call_open_channel_finish
+mm_gdbus_sim_uicc_call_open_channel_sync
+mm_gdbus_sim_uicc_call_get_atr
+mm_gdbus_sim_uicc_call_get_atr_finish
+mm_gdbus_sim_uicc_call_get_atr_sync
+mm_gdbus_sim_uicc_call_get_terminal_capabilities
+mm_gdbus_sim_uicc_call_get_terminal_capabilities_finish
+mm_gdbus_sim_uicc_call_get_terminal_capabilities_sync
+mm_gdbus_sim_uicc_call_set_terminal_capabilities
+mm_gdbus_sim_uicc_call_set_terminal_capabilities_finish
+mm_gdbus_sim_uicc_call_set_terminal_capabilities_sync
+mm_gdbus_sim_uicc_call_get_pass_through
+mm_gdbus_sim_uicc_call_get_pass_through_finish
+mm_gdbus_sim_uicc_call_get_pass_through_sync
+mm_gdbus_sim_uicc_call_set_pass_through
+mm_gdbus_sim_uicc_call_set_pass_through_finish
+mm_gdbus_sim_uicc_call_set_pass_through_sync
+<SUBSECTION Private>
+mm_gdbus_sim_uicc_complete_open_channel
+mm_gdbus_sim_uicc_complete_get_atr
+mm_gdbus_sim_uicc_complete_get_terminal_capabilities
+mm_gdbus_sim_uicc_complete_set_terminal_capabilities
+mm_gdbus_sim_uicc_complete_get_pass_through
+mm_gdbus_sim_uicc_complete_set_pass_through
+mm_gdbus_sim_uicc_interface_info
+mm_gdbus_sim_uicc_override_properties
+<SUBSECTION Standard>
+MM_GDBUS_IS_SIM_UICC
+MM_GDBUS_SIM_UICC
+MM_GDBUS_SIM_UICC_GET_IFACE
+MM_GDBUS_TYPE_SIM_UICC
+mm_gdbus_sim_uicc_get_type
+</SECTION>
+
+<SECTION>
+<FILE>MmGdbusSimUiccProxy</FILE>
+<TITLE>MmGdbusSimUiccProxy</TITLE>
+MmGdbusSimUiccProxy
+<SUBSECTION New>
+mm_gdbus_sim_uicc_proxy_new
+mm_gdbus_sim_uicc_proxy_new_finish
+mm_gdbus_sim_uicc_proxy_new_for_bus
+mm_gdbus_sim_uicc_proxy_new_for_bus_finish
+mm_gdbus_sim_uicc_proxy_new_for_bus_sync
+mm_gdbus_sim_uicc_proxy_new_sync
+<SUBSECTION Standard>
+MmGdbusSimUiccProxyClass
+MM_GDBUS_IS_SIM_UICC_PROXY
+MM_GDBUS_IS_SIM_UICC_PROXY_CLASS
+MM_GDBUS_SIM_UICC_PROXY
+MM_GDBUS_SIM_UICC_PROXY_CLASS
+MM_GDBUS_SIM_UICC_PROXY_GET_CLASS
+MM_GDBUS_TYPE_SIM_UICC_PROXY
+MmGdbusSimUiccProxyPrivate
+mm_gdbus_sim_uicc_proxy_get_type
+</SECTION>
+
+<SECTION>
+<FILE>MmGdbusSimUiccSkeleton</FILE>
+<TITLE>MmGdbusSimUiccSkeleton</TITLE>
+MmGdbusSimUiccSkeleton
+<SUBSECTION New>
+mm_gdbus_sim_uicc_skeleton_new
+<SUBSECTION Standard>
+MmGdbusSimUiccSkeletonClass
+MM_GDBUS_IS_SIM_UICC_SKELETON
+MM_GDBUS_IS_SIM_UICC_SKELETON_CLASS
+MM_GDBUS_SIM_UICC_SKELETON
+MM_GDBUS_SIM_UICC_SKELETON_CLASS
+MM_GDBUS_SIM_UICC_SKELETON_GET_CLASS
+MM_GDBUS_TYPE_SIM_UICC_SKELETON
+MmGdbusSimUiccSkeletonPrivate
+mm_gdbus_sim_uicc_skeleton_get_type
+</SECTION>
+
+<SECTION>
+<FILE>MmGdbusUiccChannel</FILE>
+<TITLE>MmGdbusUiccChannel</TITLE>
+MmGdbusUiccChannel
+MmGdbusUiccChannelIface
+<SUBSECTION Getters>
+mm_gdbus_uicc_channel_get_session_id
+<SUBSECTION Methods>
+mm_gdbus_uicc_channel_call_send_apdu
+mm_gdbus_uicc_channel_call_send_apdu_finish
+mm_gdbus_uicc_channel_call_send_apdu_sync
+mm_gdbus_uicc_channel_call_close
+mm_gdbus_uicc_channel_call_close_finish
+mm_gdbus_uicc_channel_call_close_sync
+<SUBSECTION Private>
+mm_gdbus_uicc_channel_complete_send_apdu
+mm_gdbus_uicc_channel_complete_close
+mm_gdbus_uicc_channel_interface_info
+mm_gdbus_uicc_channel_override_properties
+mm_gdbus_uicc_channel_set_session_id
+<SUBSECTION Standard>
+MM_GDBUS_IS_UICC_CHANNEL
+MM_GDBUS_UICC_CHANNEL
+MM_GDBUS_UICC_CHANNEL_GET_IFACE
+MM_GDBUS_TYPE_UICC_CHANNEL
+mm_gdbus_uicc_channel_get_type
+</SECTION>
+
+<SECTION>
+<FILE>MmGdbusUiccChannelProxy</FILE>
+<TITLE>MmGdbusUiccChannelProxy</TITLE>
+MmGdbusUiccChannelProxy
+<SUBSECTION New>
+mm_gdbus_uicc_channel_proxy_new
+mm_gdbus_uicc_channel_proxy_new_finish
+mm_gdbus_uicc_channel_proxy_new_for_bus
+mm_gdbus_uicc_channel_proxy_new_for_bus_finish
+mm_gdbus_uicc_channel_proxy_new_for_bus_sync
+mm_gdbus_uicc_channel_proxy_new_sync
+<SUBSECTION Standard>
+MmGdbusUiccChannelProxyClass
+MM_GDBUS_IS_UICC_CHANNEL_PROXY
+MM_GDBUS_IS_UICC_CHANNEL_PROXY_CLASS
+MM_GDBUS_UICC_CHANNEL_PROXY
+MM_GDBUS_UICC_CHANNEL_PROXY_CLASS
+MM_GDBUS_UICC_CHANNEL_PROXY_GET_CLASS
+MM_GDBUS_TYPE_UICC_CHANNEL_PROXY
+MmGdbusUiccChannelProxyPrivate
+mm_gdbus_uicc_channel_proxy_get_type
+</SECTION>
+
+<SECTION>
+<FILE>MmGdbusUiccChannelSkeleton</FILE>
+<TITLE>MmGdbusUiccChannelSkeleton</TITLE>
+MmGdbusUiccChannelSkeleton
+<SUBSECTION New>
+mm_gdbus_uicc_channel_skeleton_new
+<SUBSECTION Standard>
+MmGdbusUiccChannelSkeletonClass
+MM_GDBUS_IS_UICC_CHANNEL_SKELETON
+MM_GDBUS_IS_UICC_CHANNEL_SKELETON_CLASS
+MM_GDBUS_UICC_CHANNEL_SKELETON
+MM_GDBUS_UICC_CHANNEL_SKELETON_CLASS
+MM_GDBUS_UICC_CHANNEL_SKELETON_GET_CLASS
+MM_GDBUS_TYPE_UICC_CHANNEL_SKELETON
+MmGdbusUiccChannelSkeletonPrivate
+mm_gdbus_uicc_channel_skeleton_get_type
 </SECTION>
 
 <SECTION>

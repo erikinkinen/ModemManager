@@ -31,6 +31,7 @@
 #include <ModemManager.h>
 
 #include "mm-gdbus-sim.h"
+#include "mm-uicc-channel.h"
 
 G_BEGIN_DECLS
 
@@ -63,6 +64,12 @@ struct _MMSimClass {
 
 GType mm_sim_get_type (void);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMSim, g_object_unref)
+
+void           mm_sim_open_uicc_channel (MMSim *self, GBytes *aid, guint8 p2, guint timeout, GCancellable *cancellable,
+                                         GAsyncReadyCallback callback, gpointer user_data);
+MMUiccChannel *mm_sim_open_uicc_channel_finish (MMSim *self, GAsyncResult *res, GBytes **response, GError **error);
+MMUiccChannel *mm_sim_open_uicc_channel_sync (MMSim *self, GBytes *aid, guint8 p2, guint timeout, GBytes **response,
+                                              GCancellable *cancellable, GError **error);
 
 const gchar *mm_sim_get_path                (MMSim *self);
 gchar       *mm_sim_dup_path                (MMSim *self);
