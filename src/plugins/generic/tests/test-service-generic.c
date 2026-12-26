@@ -170,7 +170,9 @@ test_uicc (TestFixture *fixture)
     test_port_context_set_command (port, "AT+CSIMSLEEP=1", "\r\nOK\r\n");
     test_port_context_set_command (port, "AT+CRSM=178,12032,1,4,0", "\r\n+CRSM: 108,14,\"\"\r\n\r\nOK\r\n");
     test_port_context_set_command (port, "AT+CRSM=178,12032,1,4,14", "\r\n+CRSM: 144,0,\"610A4F08A0000000871002A1FFFF\"\r\n\r\nOK\r\n");
-    test_port_context_set_command (port, "AT+CRSM=178,12032,2,4,14", "\r\n+CRSM: 106,131,\"\"\r\n\r\nOK\r\n");
+    test_port_context_set_command (port, "AT+CRSM=178,12032,2,4,14", "\r\n+CRSM: 144,0,\"0000000000000000000000000000\"\r\n\r\nOK\r\n");
+    test_port_context_set_command (port, "AT+CRSM=178,12032,3,4,14", "\r\n+CRSM: 144,0,\"61094F07A0000000871004000000\"\r\n\r\nOK\r\n");
+    test_port_context_set_command (port, "AT+CRSM=178,12032,4,4,14", "\r\n+CRSM: 106,131,\"\"\r\n\r\nOK\r\n");
     mock_csim (port, "01A4040408A0000000871002A1", "9000");
     mock_csim (port, "0070000001", "019000");
     mock_csim (port, app_select, "9000");

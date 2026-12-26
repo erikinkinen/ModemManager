@@ -33,7 +33,9 @@ directory_free (Directory *dir)
 static gboolean
 read_directory_record (Directory *dir, const guint8 *data, gsize size, GError **error)
 {
-    while (size && *data != 0xff) {
+    /* Unused records and the tail of a fixed-length record may be
+     * zero-filled. Reject any non-padding bytes after the first pad. */
+    while (size && *data != 0xff && *data != 0x00) {
         const guint8 *entry;
         gsize left;
         guint tag;
@@ -62,8 +64,9 @@ read_directory_record (Directory *dir, const guint8 *data, gsize size, GError **
         }
     }
     while (size--) {
-        if (*data++ != 0xff)
+        if (*data != 0xff && *data != 0x00)
             goto malformed;
+        data++;
     }
     return TRUE;
 malformed:
