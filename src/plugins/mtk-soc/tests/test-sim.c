@@ -91,6 +91,28 @@ test_uicc (void)
         { "+CCHO=\"A0000000871002FF\"", "\r\n+CCHO: 4\r\n\r\nOK\r\n" },
         { NULL }
     };
+    /* The MT6293 can fill a 256-byte response with unrelated bytes
+     * after the application template or the unused-record marker. */
+    g_autofree gchar *tail = g_strnfill (488, 'A');
+    g_autofree gchar *used = g_strdup_printf ("\r\n+CRSM: 144,0,\"610A4F08A0000000871002FF%s\"\r\n\r\nOK\r\n", tail);
+    g_autofree gchar *unused = g_strdup_printf ("\r\n+CRSM: 144,0,\"FF%s61094F07A0000000871002\"\r\n\r\nOK\r\n", tail);
+    g_autofree gchar *broken = g_strdup_printf ("\r\n+CRSM: 144,0,\"610A4F09A0000000871002FF%s\"\r\n\r\nOK\r\n", tail);
+    const Exchange invalid_record[] = {
+        { "+CRSM=178,12032,1,4,0", broken },
+        { NULL }
+    };
+    const Exchange multiple[] = {
+        { "+CRSM=178,12032,1,4,0", used },
+        { "+CRSM=178,12032,2,4,0", "\r\n+CRSM: 144,0,\"61094F07A0000000871002\"\r\n\r\nOK\r\n" },
+        { NULL }
+    };
+    const Exchange padded[] = {
+        { "+CRSM=178,12032,1,4,0", used },
+        { "+CRSM=178,12032,2,4,0", unused },
+        { "+CRSM=178,12032,3,4,0", "\r\n+CRSM: 106,131\r\n\r\nOK\r\n" },
+        { "+CCHO=\"A0000000871002FF\"", "\r\n4\r\n\r\nOK\r\n" },
+        { NULL }
+    };
     static const Exchange send[] = {
         { "+CGLA=4,10,\"40C0000002\"", "\r\n+CGLA: 8,\"ABCD9000\"\r\n\r\nOK\r\n" },
         { NULL }
@@ -174,6 +196,31 @@ test_uicc (void)
     g_assert_false (g_task_propagate_boolean (task, &error));
     g_clear_error (&error);
     g_clear_object (&task);
+    task = run (sim, peer, &cmd, retry_close);
+    g_assert_true (g_task_propagate_boolean (task, &error));
+    g_clear_object (&task);
+
+    cmd.operation = MM_UICC_OPEN;
+    cmd.channel = 0;
+    cmd.data = g_bytes_new (NULL, 0);
+    task = run (sim, peer, &cmd, invalid_record);
+    g_assert_false (g_task_propagate_boolean (task, &error));
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED);
+    g_clear_error (&error);
+    g_clear_object (&task);
+    cmd.data = g_bytes_new (NULL, 0);
+    task = run (sim, peer, &cmd, multiple);
+    g_assert_false (g_task_propagate_boolean (task, &error));
+    g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED);
+    g_clear_error (&error);
+    g_clear_object (&task);
+    cmd.data = g_bytes_new (NULL, 0);
+    task = run (sim, peer, &cmd, padded);
+    g_assert_true (g_task_propagate_boolean (task, &error));
+    g_assert_cmpuint (cmd.channel, ==, 4);
+    g_clear_pointer (&cmd.response, g_bytes_unref);
+    g_clear_object (&task);
+    cmd.operation = MM_UICC_CLOSE;
     task = run (sim, peer, &cmd, retry_close);
     g_assert_true (g_task_propagate_boolean (task, &error));
     g_clear_object (&task);

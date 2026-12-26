@@ -20,6 +20,7 @@ typedef struct {
     guint record;
     guint le;
     gboolean corrected;
+    gboolean padded_read;
     GBytes *aid;
 } Directory;
 
@@ -33,6 +34,22 @@ directory_free (Directory *dir)
 static gboolean
 read_directory_record (Directory *dir, const guint8 *data, gsize size, GError **error)
 {
+    /* A modem may return all Le bytes even for a shorter fixed record.
+     * With Le=0 the short READ RECORD response buffer is 256 bytes.
+     * Limit these replies to their single application template. */
+    if (dir->padded_read && !dir->le && size == 256) {
+        const guint8 *cursor = data;
+        const guint8 *value;
+        gsize left = size;
+        gsize length;
+        guint tag;
+
+        if (*data == 0xff || !*data)
+            return TRUE;
+        if (!mm_utils_next_ber_tlv (&cursor, &left, &tag, &value, &length) || tag != 0x61)
+            goto malformed;
+        size -= left;
+    }
     /* Unused records and the tail of a fixed-length record may be
      * zero-filled. Reject any non-padding bytes after the first pad. */
     while (size && *data != 0xff && *data != 0x00) {
@@ -147,9 +164,16 @@ read_directory (MMBaseModem *modem, GTask *task)
 void
 mm_sim_uicc_at_load_usim_aid (MMBaseSim *sim, GTask *task)
 {
+    mm_sim_uicc_at_load_usim_aid_full (sim, task, FALSE);
+}
+
+void
+mm_sim_uicc_at_load_usim_aid_full (MMBaseSim *sim, GTask *task, gboolean padded_read)
+{
     g_autoptr(MMBaseModem) modem = NULL;
     Directory *dir = g_new0 (Directory, 1);
 
+    dir->padded_read = padded_read;
     dir->record = 1;
     g_object_get (sim, MM_BASE_SIM_MODEM, &modem, NULL);
     g_task_set_task_data (task, dir, (GDestroyNotify) directory_free);

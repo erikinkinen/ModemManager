@@ -231,6 +231,13 @@ uicc_command (MMBaseSim *sim, GTask *task)
 }
 
 static void
+load_usim_aid (MMBaseSim *sim, GTask *task)
+{
+    /* The MT6293 can return a padded 256-byte +CRSM reply for Le=0. */
+    mm_sim_uicc_at_load_usim_aid_full (sim, task, TRUE);
+}
+
+static void
 mm_sim_mtk_soc_init (MMSimMtkSoc *self)
 {
 }
@@ -238,5 +245,6 @@ mm_sim_mtk_soc_init (MMSimMtkSoc *self)
 static void
 mm_sim_mtk_soc_class_init (MMSimMtkSocClass *klass)
 {
+    klass->uicc_load_usim_aid = load_usim_aid;
     klass->uicc_command = uicc_command;
 }
