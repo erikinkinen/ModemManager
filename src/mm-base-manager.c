@@ -1111,7 +1111,7 @@ manager_cleanup_context_maybe_complete (ManagerCleanupContext *ctx,
 
     if (remove) {
         g_assert (device);
-        ctx->devices_to_remove = g_slist_append (ctx->devices_to_remove, device);
+        ctx->devices_to_remove = g_slist_prepend (ctx->devices_to_remove, g_object_ref (device));
     }
 
     if (ctx->tasks == NULL) {
@@ -1121,9 +1121,13 @@ manager_cleanup_context_maybe_complete (ManagerCleanupContext *ctx,
          * during iteration, in case a device has no modem and the steps
          * all fall through.
          */
-        for (iter = ctx->devices_to_remove; iter; iter = iter->next)
-            g_hash_table_remove (ctx->self->priv->devices, mm_device_get_uid (device));
-        g_slist_free (ctx->devices_to_remove);
+        for (iter = ctx->devices_to_remove; iter; iter = iter->next) {
+            const gchar *uid = mm_device_get_uid (iter->data);
+
+            if (g_hash_table_lookup (ctx->self->priv->devices, uid) == iter->data)
+                g_hash_table_remove (ctx->self->priv->devices, uid);
+        }
+        g_slist_free_full (ctx->devices_to_remove, g_object_unref);
 
         mm_obj_dbg (ctx->self, "cleanup complete");
         mm_sleep_context_complete (ctx->sleep_ctx, NULL);
