@@ -3898,6 +3898,8 @@ test_crsm_response (void)
 
         g_assert (ret == crsm_tests[i].ret);
         g_assert (ret == (error ? FALSE : TRUE));
+        if (!ret)
+            g_assert_cmpstr (error->message, ==, "Failed to parse CRSM query result");
 
         g_clear_error (&error);
 

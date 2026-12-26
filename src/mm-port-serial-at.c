@@ -56,6 +56,7 @@ struct _MMPortSerialAtPrivate {
     gchar **init_sequence;
     gboolean send_lf;
     gboolean disable_trace;
+    guint pending_card_commands;
 };
 
 /*****************************************************************************/
@@ -321,6 +322,16 @@ serial_command_ready (MMPortSerial *port,
     gchar *str;
 
     response_buffer = mm_port_serial_command_finish (port, res, &error);
+    if (g_task_get_task_data (task)) {
+        MMPortSerialAt *self = MM_PORT_SERIAL_AT (port);
+
+        self->priv->pending_card_commands--;
+        /* No terminal result was seen. A late reply may be split across
+         * reads or mistaken for the next command's response. */
+        if (g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT) ||
+            g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            mm_port_serial_at_disable_trace (self);
+    }
     if (!response_buffer) {
         g_task_return_error (task, error);
         g_object_unref (task);
@@ -353,6 +364,17 @@ mm_port_serial_at_command (MMPortSerialAt *self,
                                     cancellable, NULL, NULL, callback, user_data);
 }
 
+static gboolean
+is_card_command (const gchar *command)
+{
+    if (!g_ascii_strncasecmp (command, "AT", 2))
+        command += 2;
+    return (!g_ascii_strncasecmp (command, "+CSIM=", 6) ||
+            !g_ascii_strncasecmp (command, "+CRSM=", 6) ||
+            !g_ascii_strncasecmp (command, "+CCHO=", 6) ||
+            !g_ascii_strncasecmp (command, "+CGLA=", 6));
+}
+
 void
 mm_port_serial_at_command_full (MMPortSerialAt *self,
                                 const char *command,
@@ -380,6 +402,14 @@ mm_port_serial_at_command_full (MMPortSerialAt *self,
     g_return_if_fail (buf != NULL);
 
     task = g_task_new (self, NULL, callback, user_data);
+
+    /* Suppress raw bytes before queuing. Echoes and reply fragments need
+     * not include the AT prefix, and several requests can be outstanding. */
+    if (is_card_command (command)) {
+        self->priv->pending_card_commands++;
+        g_task_set_task_data (task, GUINT_TO_POINTER (TRUE), NULL);
+        allow_cached = FALSE;
+    }
 
     mm_port_serial_command_full (MM_PORT_SERIAL (self),
                                  buf,
@@ -442,7 +472,8 @@ debug_log (MMPortSerial *self,
     static GString *debug = NULL;
     const  char    *s;
 
-    if (MM_PORT_SERIAL_AT (self)->priv->disable_trace)
+    if (MM_PORT_SERIAL_AT (self)->priv->disable_trace ||
+        MM_PORT_SERIAL_AT (self)->priv->pending_card_commands)
         return;
     if (!debug)
         debug = g_string_sized_new (256);

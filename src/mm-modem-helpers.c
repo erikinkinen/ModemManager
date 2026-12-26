@@ -2353,11 +2353,9 @@ mm_3gpp_parse_crsm_response (const gchar *reply,
     }
 
     if (*hex == NULL) {
-        g_set_error (error,
-                     MM_CORE_ERROR,
-                     MM_CORE_ERROR_FAILED,
-                     "Failed to parse CRSM query result '%s'",
-                     reply);
+        /* Even a malformed response may contain a complete card record. */
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                             "Failed to parse CRSM query result");
         return FALSE;
     }
 
