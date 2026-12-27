@@ -120,13 +120,15 @@ mm_plugin_create_mtk_soc (void)
 {
     static const gchar *subsystems[] = { "wwan", "net", NULL };
     static const gchar *drivers[] = { MM_MT6293_DRIVER, NULL };
+    gboolean use_mux = mm_mtk_soc_radio_enabled ();
 
     MMPlugin *self = MM_PLUGIN (
         g_object_new (MM_TYPE_PLUGIN_MTK_SOC,
                       MM_PLUGIN_NAME,               MM_MODULE_NAME,
                       MM_PLUGIN_ALLOWED_SUBSYSTEMS, subsystems,
                       MM_PLUGIN_ALLOWED_DRIVERS,    drivers,
-                      MM_PLUGIN_CUSTOM_INIT,        mm_mtk_soc_radio_enabled () ? &radio_probe : NULL,
+                      MM_PLUGIN_EXCLUSIVE_DRIVERS,  use_mux,
+                      MM_PLUGIN_CUSTOM_INIT,        use_mux ? &radio_probe : NULL,
                       MM_PLUGIN_ALLOWED_AT,         TRUE,
                       NULL));
 

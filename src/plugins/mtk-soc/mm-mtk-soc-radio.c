@@ -21,6 +21,7 @@
 #include "mm-mtk-soc-slots.h"
 #include "mm-mtk-soc-mux-port.h"
 #include "mm-device.h"
+#include "mm-log-object.h"
 
 #define RADIO_KEY "mtk-soc-radio"
 #define OTHER_KEY "mtk-soc-other"
@@ -28,6 +29,7 @@
 struct _MMMtkSocRadio {
     guint             refs;
     GTask            *probe;
+    GSource          *probe_cancel;
     MMMtkSocMux      *mux;
     MMPortSerialAt   *control;
     GQueue            queue;
@@ -46,7 +48,7 @@ mm_mtk_soc_radio_unref (MMMtkSocRadio *self)
 {
     if (--self->refs)
         return;
-    g_assert (!self->probe && g_queue_is_empty (&self->queue));
+    g_assert (!self->probe && !self->probe_cancel && g_queue_is_empty (&self->queue));
     mm_mtk_soc_mux_free (self->mux);
     if (self->control) {
         if (mm_port_serial_is_open (MM_PORT_SERIAL (self->control)))
@@ -122,12 +124,19 @@ mux_ready (MMMtkSocMux *mux, const GError *error, gpointer user_data)
         g_warning ("MediaTek SoC modem lost multiplexed transport");
         return;
     }
+    if (radio->probe_cancel) {
+        g_source_destroy (radio->probe_cancel);
+        g_clear_pointer (&radio->probe_cancel, g_source_unref);
+    }
+    if (g_task_return_error_if_cancelled (task)) {
+        mm_mtk_soc_radio_unref (radio);
+        return;
+    }
     probe = g_task_get_source_object (task);
     if (!error)
         radio->control = mm_mtk_soc_mux_open_port (mux, MM_MTK_SOC_MUX_POWER_AT, &inner);
-    if (error || !radio->control || g_task_return_error_if_cancelled (task)) {
-        if (error || inner)
-            g_task_return_error (task, error ? g_error_copy (error) : g_steal_pointer (&inner));
+    if (!radio->control) {
+        g_task_return_error (task, error ? g_error_copy (error) : g_steal_pointer (&inner));
         mm_mtk_soc_radio_unref (radio);
         return;
     }
@@ -136,18 +145,93 @@ mux_ready (MMMtkSocMux *mux, const GError *error, gpointer user_data)
     g_task_return_boolean (task, TRUE);
 }
 
+static gboolean
+mux_probe_cancelled (GCancellable *cancellable, MMMtkSocRadio *radio)
+{
+    g_autoptr(GTask) task = g_steal_pointer (&radio->probe);
+
+    /* This source is being dispatched and will be removed on return. */
+    g_clear_pointer (&radio->probe_cancel, g_source_unref);
+    mm_mtk_soc_radio_unref (radio);
+    g_task_return_error_if_cancelled (task);
+    return G_SOURCE_REMOVE;
+}
+
+typedef struct {
+    const MMMtkSocMuxLayout *layout;
+    MMPortSerialAt          *port;
+    guint                    bank;
+    guint                    retries;
+} ProbeContext;
+
+static void
+probe_context_free (ProbeContext *ctx)
+{
+    g_object_unref (ctx->port);
+    g_free (ctx);
+}
+
+static gboolean
+parse_radio_mask (const gchar *reply, guint *mask)
+{
+    if (!reply || !g_str_has_prefix (reply, "+EFUN: ") || strlen (reply) != 8 ||
+        reply[7] < '0' || reply[7] > '3')
+        return FALSE;
+    *mask = reply[7] - '0';
+    return TRUE;
+}
+
+static gboolean query_initial_power (gpointer user_data);
+
 static void
 power_checked (MMPortSerialAt *port, GAsyncResult *res, GTask *task)
 {
+    ProbeContext *ctx = g_task_get_task_data (task);
     g_autoptr(GError) error = NULL;
     g_autofree gchar *reply = mm_port_serial_at_command_finish (port, res, &error);
-    const gchar *bank = g_getenv ("MM_MT6293_BANK");
-    gboolean automatic = !bank || !g_strcmp0 (bank, "auto");
+    const gchar *failure = NULL;
+    gboolean transient = TRUE;
+    guint mask;
     MMMtkSocRadio *radio;
     int fd;
 
-    if (g_strcmp0 (reply, "+EFUN: 0") || (!automatic && g_strcmp0 (bank, "1") && g_strcmp0 (bank, "2"))) {
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "MediaTek SoC modem invalid initial radio state");
+    if (g_task_return_error_if_cancelled (task)) {
+        g_object_unref (task);
+        return;
+    }
+    if (g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT))
+        failure = "timeout";
+    else if (error && error->domain == MM_MOBILE_EQUIPMENT_ERROR)
+        failure = "modem rejection";
+    else if (error) {
+        failure = "transport failure";
+        transient = FALSE;
+    } else if (!parse_radio_mask (reply, &mask))
+        failure = "malformed response";
+    else if (mask)
+        failure = "nonzero radio mask";
+
+    /* SIM startup may complete before the radio mask settles. Only repeat
+     * the read. Never change either bank or start CMUX without a clean zero. */
+    if (failure) {
+        if (transient && ctx->retries < 2) {
+            g_autoptr(GSource) delay = g_timeout_source_new (500);
+            GCancellable *cancellable = g_task_get_cancellable (task);
+
+            ctx->retries++;
+            mm_obj_msg (port, "initial radio query: %s, retry %u", failure, ctx->retries);
+            if (cancellable) {
+                g_autoptr(GSource) cancelled = g_cancellable_source_new (cancellable);
+
+                g_source_set_dummy_callback (cancelled);
+                g_source_add_child_source (delay, cancelled);
+            }
+            g_source_set_callback (delay, query_initial_power, task, NULL);
+            g_source_attach (delay, g_task_get_context (task));
+            return;
+        }
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "MediaTek SoC modem initial radio query: %s", failure);
         g_object_unref (task);
         return;
     }
@@ -163,15 +247,35 @@ power_checked (MMPortSerialAt *port, GAsyncResult *res, GTask *task)
     radio = g_new0 (MMMtkSocRadio, 1);
     radio->refs = 1;
     radio->probe = task;
-    radio->mux = mm_mtk_soc_mux_new (g_task_get_task_data (task), fd,
-                                      automatic ? MM_MTK_SOC_MUX_AUTO : (guint) (bank[0] - '0'),
-                                      TRUE, mux_ready, radio, &error);
-    if (radio->mux)
-        mm_mtk_soc_mux_request_network (radio->mux);
-    else {
+    radio->mux = mm_mtk_soc_mux_new (ctx->layout, fd, ctx->bank, TRUE, mux_ready, radio, &error);
+    if (!radio->mux) {
         close (fd);
         mux_ready (NULL, error, radio);
+        return;
     }
+    mm_mtk_soc_mux_request_network (radio->mux);
+    /* MMPortSerial no longer owns the wire. Cancel the unpublished mux
+     * in its main context, ahead of any further link setup commands. */
+    if (g_task_get_cancellable (task)) {
+        radio->probe_cancel = g_cancellable_source_new (g_task_get_cancellable (task));
+        g_source_set_priority (radio->probe_cancel, G_PRIORITY_HIGH);
+        g_source_set_callback (radio->probe_cancel, (GSourceFunc) mux_probe_cancelled, radio, NULL);
+        g_source_attach (radio->probe_cancel, g_task_get_context (task));
+    }
+}
+
+static gboolean
+query_initial_power (gpointer user_data)
+{
+    GTask *task = G_TASK (user_data);
+    ProbeContext *ctx = g_task_get_task_data (task);
+
+    if (g_task_return_error_if_cancelled (task))
+        g_object_unref (task);
+    else
+        mm_port_serial_at_command (ctx->port, "+EFUN?", 5, FALSE, FALSE, g_task_get_cancellable (task),
+                                   (GAsyncReadyCallback) power_checked, task);
+    return G_SOURCE_REMOVE;
 }
 
 static void
@@ -181,18 +285,36 @@ sim_started (MMPortSerialAt *port, GAsyncResult *res, GTask *task)
     g_autofree gchar *reply = mm_port_serial_at_command_finish (port, res, &error);
 
     if (error) {
-        g_task_return_error (task, g_steal_pointer (&error));
+        if (!g_task_return_error_if_cancelled (task))
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                     "MediaTek SoC modem SIM startup failed");
         g_object_unref (task);
         return;
     }
-    mm_port_serial_at_command (port, "+EFUN?", 5, FALSE, FALSE, g_task_get_cancellable (task),
-                               (GAsyncReadyCallback) power_checked, task);
+    query_initial_power (task);
 }
 
 void
 mm_mtk_soc_radio_probe_start (GTask *task, MMPortSerialAt *port, const MMMtkSocMuxLayout *layout)
 {
-    g_task_set_task_data (task, (gpointer) layout, NULL);
+    const gchar *bank = g_getenv ("MM_MT6293_BANK");
+    ProbeContext *ctx;
+
+    if (g_task_return_error_if_cancelled (task)) {
+        g_object_unref (task);
+        return;
+    }
+    if (bank && !g_str_equal (bank, "auto") && !g_str_equal (bank, "1") && !g_str_equal (bank, "2")) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "Invalid MediaTek SoC modem bank selection");
+        g_object_unref (task);
+        return;
+    }
+    ctx = g_new0 (ProbeContext, 1);
+    ctx->layout = layout;
+    ctx->port = g_object_ref (port);
+    ctx->bank = (!bank || g_str_equal (bank, "auto")) ? MM_MTK_SOC_MUX_AUTO : (guint) (bank[0] - '0');
+    g_task_set_task_data (task, ctx, (GDestroyNotify) probe_context_free);
     mm_port_serial_at_disable_trace (port);
     mm_port_serial_at_command (port, "+CFUN=1", 20, FALSE, FALSE, g_task_get_cancellable (task),
                                (GAsyncReadyCallback) sim_started, task);
@@ -270,14 +392,12 @@ power_read (MMPortSerialAt *port, GAsyncResult *res, GTask *task)
     static const char *commands[] = { "+EFUN=0", "+EFUN=1", "+EFUN=2", "+EFUN=3" };
     guint mask;
 
-    if (!reply || !g_str_has_prefix (reply, "+EFUN: ") || strlen (reply) != 8 ||
-        reply[7] < '0' || reply[7] > '3') {
+    if (!parse_radio_mask (reply, &mask)) {
         if (!error)
             error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Unknown MediaTek SoC modem radio mask");
         power_done (task, MM_MODEM_POWER_STATE_UNKNOWN, error);
         return;
     }
-    mask = reply[7] - '0';
     if (request->checking && mask != request->expected) {
         /* The firmware may acknowledge EFUN before it applies the mask. */
         if (request->retries++ < 4) {

@@ -76,6 +76,25 @@ if plugins_options['mtk-soc']
     c_args: c_args,
   )
   test('test-mtk-soc-uicc', exe, suite: 'daemon', env: test_env)
+  exe = executable(
+    'test-mtk-soc-probe',
+    sources: [
+      'mock-at-modem.c',
+      '../mm-plugin.c',
+      '../mm-port-probe.c',
+      '../mm-port-probe-at.c',
+      '../plugins/mtk-soc/cmux.c',
+      '../plugins/mtk-soc/mm-mt6293.c',
+      '../plugins/mtk-soc/mm-mtk-soc-mux.c',
+      '../plugins/mtk-soc/mm-mtk-soc-mux-port.c',
+      '../plugins/mtk-soc/mm-mtk-soc-radio.c',
+      '../plugins/mtk-soc/tests/test-probe.c',
+    ],
+    include_directories: [top_inc, mtk_soc_inc, include_directories('../plugins')],
+    dependencies: [libmmbase_dep, libsms_dep, gmodule_dep],
+    c_args: c_args + ['-DMM_MODULE_NAME="mtk-soc"'],
+  )
+  test('test-mtk-soc-probe', exe, suite: 'daemon', env: test_env)
 endif
 
 if get_option('fuzzer')
