@@ -45,6 +45,7 @@
 #define MM_PLUGIN_IS_GENERIC                   "is-generic"
 #define MM_PLUGIN_ALLOWED_SUBSYSTEMS           "allowed-subsystems"
 #define MM_PLUGIN_ALLOWED_DRIVERS              "allowed-drivers"
+#define MM_PLUGIN_EXCLUSIVE_DRIVERS            "exclusive-drivers"
 #define MM_PLUGIN_FORBIDDEN_DRIVERS            "forbidden-drivers"
 #define MM_PLUGIN_ALLOWED_VENDOR_IDS           "allowed-vendor-ids"
 #define MM_PLUGIN_ALLOWED_PRODUCT_IDS          "allowed-product-ids"
@@ -86,6 +87,7 @@ typedef enum {
     MM_PLUGIN_SUPPORTS_HINT_MAYBE,
     MM_PLUGIN_SUPPORTS_HINT_LIKELY,
     MM_PLUGIN_SUPPORTS_HINT_SUPPORTED,
+    MM_PLUGIN_SUPPORTS_HINT_EXCLUSIVE,
 } MMPluginSupportsHint;
 
 typedef struct _MMPlugin MMPlugin;

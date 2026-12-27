@@ -107,6 +107,10 @@ plugin_manager_build_plugins_list (MMPluginManager *self,
             /* Likely supported, add to head of list */
             list = g_list_prepend (list, g_object_ref (l->data));
             break;
+        case MM_PLUGIN_SUPPORTS_HINT_EXCLUSIVE:
+            /* The generic plugin cannot safely probe this transport. */
+            g_list_free_full (list, g_object_unref);
+            return g_list_prepend (NULL, g_object_ref (l->data));
         case MM_PLUGIN_SUPPORTS_HINT_SUPPORTED:
             /* Really supported, clean existing list and add it alone */
             if (list) {

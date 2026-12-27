@@ -71,6 +71,7 @@ struct _MMPluginPrivate {
     /* Pre-probing filters */
     gchar **subsystems;
     gchar **drivers;
+    gboolean exclusive_drivers;
     gchar **forbidden_drivers;
     guint16 *vendor_ids;
     mm_uint16_pair *product_ids;
@@ -114,6 +115,7 @@ enum {
     PROP_IS_GENERIC,
     PROP_ALLOWED_SUBSYSTEMS,
     PROP_ALLOWED_DRIVERS,
+    PROP_EXCLUSIVE_DRIVERS,
     PROP_FORBIDDEN_DRIVERS,
     PROP_ALLOWED_VENDOR_IDS,
     PROP_ALLOWED_PRODUCT_IDS,
@@ -915,6 +917,24 @@ mm_plugin_discard_port_early (MMPlugin       *self,
                                    &need_product_probing))
         return MM_PLUGIN_SUPPORTS_HINT_UNSUPPORTED;
 
+    /* A transport-specific initialization may change the wire protocol.
+     * After a definitive driver match, a failure must not hand the port
+     * to a plugin expecting the original protocol. */
+    if (self->priv->exclusive_drivers && self->priv->drivers) {
+        const gchar *driver = mm_kernel_device_get_driver (port);
+
+        if (!driver) {
+            const gchar **drivers = mm_device_get_drivers (device);
+
+            /* A sibling driver is only conclusive on a single-driver device. */
+            if (!drivers || !drivers[0] || drivers[1])
+                return MM_PLUGIN_SUPPORTS_HINT_UNSUPPORTED;
+            driver = drivers[0];
+        }
+        return g_strv_contains ((const gchar *const *) self->priv->drivers, driver) ?
+            MM_PLUGIN_SUPPORTS_HINT_EXCLUSIVE : MM_PLUGIN_SUPPORTS_HINT_UNSUPPORTED;
+    }
+
     /* If there are no post-probing filters, this plugin is the only one (except
      * for the generic one) which will grab the port */
     if (!HAS_POST_PROBING_FILTERS (self))
@@ -1190,6 +1210,9 @@ set_property (GObject *object,
         /* Construct only */
         self->priv->is_generic = g_value_get_boolean (value);
         break;
+    case PROP_EXCLUSIVE_DRIVERS:
+        self->priv->exclusive_drivers = g_value_get_boolean (value);
+        break;
     case PROP_ALLOWED_SUBSYSTEMS:
         /* Construct only */
         self->priv->subsystems = g_value_dup_boxed (value);
@@ -1326,6 +1349,9 @@ get_property (GObject *object,
         break;
     case PROP_IS_GENERIC:
         g_value_set_boolean (value, self->priv->is_generic);
+        break;
+    case PROP_EXCLUSIVE_DRIVERS:
+        g_value_set_boolean (value, self->priv->exclusive_drivers);
         break;
     case PROP_ALLOWED_SUBSYSTEMS:
         g_value_set_boxed (value, self->priv->subsystems);
@@ -1479,6 +1505,14 @@ mm_plugin_class_init (MMPluginClass *klass)
          g_param_spec_boolean (MM_PLUGIN_IS_GENERIC,
                                "Generic",
                                "Whether the plugin is the generic one",
+                               FALSE,
+                               G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY));
+
+    g_object_class_install_property
+        (object_class, PROP_EXCLUSIVE_DRIVERS,
+         g_param_spec_boolean (MM_PLUGIN_EXCLUSIVE_DRIVERS,
+                               "Exclusive drivers",
+                               "Do not try other plugins on ports matching an allowed driver",
                                FALSE,
                                G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY));
 
